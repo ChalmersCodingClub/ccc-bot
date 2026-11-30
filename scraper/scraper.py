@@ -11,6 +11,28 @@ _USER_RANK_RE   = re.compile(r'<span class="info_label">Rank</span>\s*<span clas
 _USER_SCORE_RE  = re.compile(r'<span class="info_label">Score</span>\s*<span class="important_text">([^<]+)</span>')
 _USER_NAME_RE   = re.compile(r'<span class="image_info-text-main[^"]*"[^>]*>([^<]+)</span>')
 
+# Country pages head each table with `<h2 class="strip-title">Top N <kind> from
+# <Country></h2>`. Tables are routed by that heading, never by position: Kattis
+# reordered the page ~2026-11-25 (users moved ahead of affiliations), and the
+# old `tables[0]`/`tables[1]` indexing then fed the users table into
+# affiliation_obs → REJECT-ALL, rolling back every country scrape for 6 days.
+_COUNTRY_SECTION_RE = re.compile(
+    r'<h2 class="strip-title">\s*Top\s+[\d,]+\s+(users|affiliations|subdivisions)\b')
+
+
+def country_tables(client, html):
+    """Split a /countries/<slug> page into {'users'|'affiliations'|
+    'subdivisions': rows}, keyed by each section's heading. A section that is
+    absent (e.g. subdivisions on a subdivision-less country) is simply missing
+    from the dict; a heading with no table maps to []."""
+    heads = list(_COUNTRY_SECTION_RE.finditer(html))
+    out = {}
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(html)
+        tables = client.get_tables(html[m.end():end])
+        out[m.group(1)] = tables[0] if tables else []
+    return out
+
 
 def parse_user_page(html):
     """Parse a /users/<slug> profile page -> (display_name, rank, score).
@@ -70,21 +92,34 @@ class Scraper(KattisHttpClient):
         With track=False (observe-only): write the requested tables
         (`observe_users` → users toplist, `observe_affiliations` → affiliation
         aggregate list) with force_tracked=False (no backstop fan-out), and
-        never touch the subdivisions table (no discovery, and sidesteps the
-        missing-tables[2] crash on subdivision-less countries)."""
-        tables = self.download_tables(f"https://open.kattis.com/countries/{slug}")
+        never touch the subdivisions table (no discovery).
+
+        Tables are found by section heading (`country_tables`), not position.
+        A requested users/affiliations section that is missing raises (layout
+        change → loud failure); a missing subdivisions section is normal for
+        subdivision-less countries and is skipped."""
+        sections = country_tables(self, self.download_html(f"https://open.kattis.com/countries/{slug}"))
+
+        def need(kind):
+            if kind not in sections:
+                raise ValueError(f"country page {slug}: no '{kind}' section "
+                                 f"(found {sorted(sections)}) — layout changed?")
+            return sections[kind]
+
         ts = self._ts(time)
         # All tables of one scrape commit together, or not at all.
         with self.kattis_conn.transaction():
             if track:
-                self.kattis_conn.add_affiliation_rows( tables[0], context, ts, force_tracked=True)
-                self.kattis_conn.add_user_rows(        tables[1], context, ts, force_tracked=True)
-                self.kattis_conn.add_subdivision_rows( tables[2], context, ts, country=slug, force_tracked=True)
+                self.kattis_conn.add_affiliation_rows( need('affiliations'), context, ts, force_tracked=True)
+                self.kattis_conn.add_user_rows(        need('users'), context, ts, force_tracked=True)
+                if 'subdivisions' in sections:
+                    self.kattis_conn.add_subdivision_rows(sections['subdivisions'], context, ts,
+                                                          country=slug, force_tracked=True)
                 return
             if observe_affiliations:
-                self.kattis_conn.add_affiliation_rows( tables[0], context, ts, force_tracked=False)
+                self.kattis_conn.add_affiliation_rows( need('affiliations'), context, ts, force_tracked=False)
             if observe_users:
-                self.kattis_conn.add_user_rows(        tables[1], context, ts, force_tracked=False)
+                self.kattis_conn.add_user_rows(        need('users'), context, ts, force_tracked=False)
 
     def scrape_affiliation(self, slug, display_name, context, time=None, track=True):
         """Scrape /affiliations/<slug>. track=True (discovery): force_track the

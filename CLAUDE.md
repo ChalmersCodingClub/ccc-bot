@@ -69,8 +69,7 @@ contexts, only rank differs** (rank is position within that ranklist).
     Unlike `discover_*` they write rows with `force_tracked=False`, so the
     sub-entities do **not** become tracked and do **not** spawn per-user
     backstop jobs; the country observe path also never touches the subdivisions
-    table (no discovery, and avoids the missing-`tables[2]` crash on
-    subdivision-less countries). They are the no-backstop **alternative** to
+    table (no discovery). They are the no-backstop **alternative** to
     `discover_*` — set the observe flags or the discover flags on a given
     entity, not both. (`observe_users` also applies to an affiliation entity, to
     grab its user toplist untracked; `observe_affiliations` is country-only.)
@@ -352,6 +351,15 @@ scan).
   `report_grid-problems_table` classes — Kattis changed it; the parser was
   updated. If scraping breaks with "list index out of range", check the class
   string first.
+- **Country pages are routed by section heading, never table index.** Each
+  table sits under `<h2 class="strip-title">Top N <users|affiliations|
+  subdivisions> from …`; `country_tables` (`scraper/scraper.py`) splits on
+  those. Kattis reordered the page ~2026-11-25 (users moved ahead of
+  affiliations, and lists grew: users 50→100, affiliations up to 100), and the
+  old `tables[0]`/`tables[1]` routing fed users into `affiliation_obs` →
+  `REJECT-ALL`, rolling back **every** country scrape (all observe contexts
+  and `swe`) for ~6 days. Subdivision-less countries (e.g. ISL) simply have no
+  subdivisions section. Test: `tests/test_country_page.py`.
 - Scores use thousands-separator commas (`"9,509.5"`). `_num()` strips them
   before `int`/`float`.
 - Per-affiliation pages show **top 50**; global ranklists show **top 100**;
