@@ -1,5 +1,5 @@
 """Offline tests for `KattisDbConn.split_names` (the bot's `names` option) and
-`distinct_display_names` (its autocomplete).
+`complete_names` (its autocomplete).
 
 `/kattis` takes comma-separated names, but some display names contain commas
 ("Birkbeck, University of London" — 18 affiliations and 6 users in prod,
@@ -7,6 +7,8 @@
 even though autocomplete offers them.
 Run standalone: `python3 tests/test_names.py` (no pytest dependency).
 """
+import contextlib
+import io
 import os
 import sys
 
@@ -24,9 +26,10 @@ def _conn():
             ('a.b.c', 'A, B, C'),
             ('a', 'A'),
             ('london.ac.uk', 'University of London')]):
-        c.add_affiliation_rows(
-            [[(str(i + 1), None), (name, f'affiliations/{slug}'), ('', None), ('5', None), ('1.0', None)]],
-            'global', 1000 + i)
+        with contextlib.redirect_stdout(io.StringIO()):     # the WROTE log lines
+            c.add_affiliation_rows(
+                [[(str(i + 1), None), (name, f'affiliations/{slug}'), ('', None), ('5', None), ('1.0', None)]],
+                'global', 1000 + i)
     return c
 
 
@@ -65,9 +68,13 @@ def test_many_names():
 
 
 def _users(c, names, ts=1000):
-    c.add_user_rows(
-        [[(str(i + 1), None), (n, f'users/u{ts}-{i}'), ('', None), ('', None), ('1.0', None)]
-         for i, n in enumerate(names)], 'global', ts)
+    """One scrape. An entry is a display name (slug: its lowercased, dashed
+    form, so the same name twice is the same account) or a (name, slug) pair."""
+    pairs = [n if isinstance(n, tuple) else (n, n.lower().replace(' ', '-')) for n in names]
+    with contextlib.redirect_stdout(io.StringIO()):
+        c.add_user_rows(
+            [[(str(i + 1), None), (n, f'users/{slug}'), ('', None), ('', None), ('1.0', None)]
+             for i, (n, slug) in enumerate(pairs)], 'global', ts)
 
 
 def test_autocomplete_matching_and_order():
@@ -75,7 +82,7 @@ def test_autocomplete_matching_and_order():
     _users(c, ['Joshua Andersson', 'anders And', 'Åke Andersson', 'Zandersson', 'Bo Ek',
                'Anders Zorn', 'ANDERS berg'])
     _users(c, ['Bo Ek'], ts=2000)       # seen twice, listed once
-    ac = lambda q, limit=25: c.distinct_display_names('user', q, limit)
+    ac = lambda q, limit=25: c.complete_names('user', q, limit)
 
     # Prefix matches first, then later-word matches, then other substrings;
     # alphabetical (case-insensitive) within each group.
@@ -87,8 +94,30 @@ def test_autocomplete_matching_and_order():
     assert ac('nope') == []
     assert ac('100%') == [] and ac('_') == []       # nothing is a wildcard
     assert ac('', 3) == ['anders And', 'ANDERS berg', 'Anders Zorn']
-    assert c.distinct_display_names('uni', 'and') == []     # per type
-    assert c.distinct_display_names('bogus', 'and') == []
+    assert c.complete_names('uni', 'and') == []     # per type
+    assert c.complete_names('bogus', 'and') == []
+
+
+def test_autocomplete_offers_one_choice_per_account():
+    """A name two accounts carry is offered once per account, with the slug;
+    a renamed account is offered once, under its current name where that
+    matches; a slug can be typed instead of a name. Every choice resolves to
+    exactly the account it was offered for."""
+    c = KattisDbConn(':memory:')
+    _users(c, [('Ryan Tan', 'ryan-tan10'), ('Ryan Tan', 'ryan-tan5'), ('Stefan', 'svelte'),
+               ('Björn Martinsson', 'pajenegod'), ('Bo Ek', 'bo-ek')])
+    _users(c, [('Stefan Karlsson', 'svelte'), ('Bo Ek', 'bo-ek')], ts=2000)
+    ac = lambda q: c.complete_names('user', q)
+    assert ac('ryan') == ['Ryan Tan (ryan-tan10)', 'Ryan Tan (ryan-tan5)']
+    assert ac('ste') == ['Stefan Karlsson']         # not also the old 'Stefan'
+    assert ac('stefan k') == ['Stefan Karlsson']
+    assert ac('paje') == ['Björn Martinsson']       # by slug
+    assert ac('') == ['Björn Martinsson', 'Bo Ek', 'Ryan Tan (ryan-tan10)',
+                      'Ryan Tan (ryan-tan5)', 'Stefan Karlsson'], ac('')
+    for q in ('', 'ryan', 'ste', 'paje', 'e'):
+        for choice in ac(q):
+            assert len(c.resolve('user', choice)) == 1, choice
+    assert c.resolve('user', 'Ryan Tan (ryan-tan5)') == ['ryan-tan5']
 
 
 def test_autocomplete_does_not_query_per_keystroke():
@@ -100,19 +129,22 @@ def test_autocomplete_does_not_query_per_keystroke():
     _users(c, ['Ada', 'Bob'])
     queries = []
     c.conn.set_trace_callback(queries.append)
-    assert c.distinct_display_names('user', 'a') == ['Ada']
+    assert c.complete_names('user', 'a') == ['Ada']
     n = len(queries)
-    assert n == 1, queries
+    assert n == 2, queries          # the name pass + slug_alias, once
     for q in ('', 'a', 'b', 'bo', 'zzz'):
-        c.distinct_display_names('user', q)
+        c.complete_names('user', q)
+        c.resolve('user', q)
+        c.split_names('user', q + ', Ada, Bob')
+        c.labels('user', ['ada'])
     assert len(queries) == n, queries
     c.conn.set_trace_callback(None)
 
     _users(c, ['Alva'], ts=2000)
-    assert c.distinct_display_names('user', 'a') == ['Ada']             # still cached
-    loaded_at, names = c._names['user']
-    c._names['user'] = (loaded_at - kdb.NAMES_CACHE_SECONDS - 1, names)  # expire it
-    assert c.distinct_display_names('user', 'a') == ['Ada', 'Alva']
+    assert c.complete_names('user', 'a') == ['Ada']                     # still cached
+    loaded_at, d = c._dirs['user']
+    c._dirs['user'] = (loaded_at - kdb.NAMES_CACHE_SECONDS - 1, d)      # expire it
+    assert c.complete_names('user', 'a') == ['Ada', 'Alva']
 
 
 def _run_all():

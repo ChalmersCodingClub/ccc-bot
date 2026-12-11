@@ -1,3 +1,4 @@
+import html as htmllib
 import re
 
 from .http_client import EntityGone, KattisHttpClient
@@ -57,7 +58,7 @@ def parse_user_page(html):
         txt = txt.strip()
         return None if txt in ('-', '', 'N/A') else cast(txt.replace(',', ''))
 
-    return name_m.group(1).strip(), _num(rank_m.group(1), int), _num(score_m.group(1), float)
+    return htmllib.unescape(name_m.group(1)).strip(), _num(rank_m.group(1), int), _num(score_m.group(1), float)
 
 
 class Scraper(KattisHttpClient):

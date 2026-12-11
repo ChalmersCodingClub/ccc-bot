@@ -117,10 +117,11 @@ stats page is also not scraped (by request — uninteresting).
 - Slugs are Kattis URL identifiers: user `joshua-andersson`, affiliation
   `chalmers.se`, country `SWE` (ISO-3166-α3), subdivision `SWE/AB` (ISO-3166-2).
   They are **opaque** — `jasnah` = "Alexander Skidanov". Display name ≠ slug.
-- Slugs are captured **going forward** from the first `<a href>` in each
-  scraped cell. **Historical rows have `shortname=NULL`** — they predate
-  capture. A one-shot backfill from a Kattis admin DB dump is planned but not
-  done; do not assume historical rows have slugs.
+- Slugs are captured from the first `<a href>` in each scraped cell, since
+  2026-05-22. Rows from before that were stored without one and were
+  **backfilled on 2026-12-11** (`migrations/backfill_slugs.py`, see "Identity"
+  below) — every ranklist row now has a slug, and the write path never stores
+  one without.
 - The first link must be **exactly** the entity's page — `shortname_from_href`
   (`db/kattis_db_conn.py`) accepts `users/<x>`, `affiliations/<x>`,
   `countries/<X>`, `countries/<X>/<Y>` and nothing else (no sub-paths, query
@@ -134,9 +135,54 @@ stats page is also not scraped (by request — uninteresting).
   progolympstatus counts these lines (`cccbot.shortnames`) and alerts on
   Discord; **keep the prefixes stable**. Test: `tests/test_shortnames.py`.
 - Languages have no anchor/slug → `shortname = display_name` for them.
-- **The bot still queries by `display_name`, not slug** (see `history()`),
-  because that's what users type and what historical rows have. Migrating the
-  read path to slug-keyed identity waits for the Kattis dump.
+
+### Identity: the bot reads by slug
+People type display names; **every read is keyed by slug** (`history`,
+`get_top`, `/setname`). A rename keeps its line, and two accounts with one
+name are two lines.
+- **`slug_alias(kind, shortname, canonical)`** — earlier slugs of an account
+  (users can change their slug; Kattis merges accounts). Applied at read time;
+  rows keep the slug they were scraped under. One level deep (an alias never
+  points at an alias). Add one with
+  `KattisDbConn.add_alias('user', '<old>', '<current>')` when you notice a slug
+  change: one slug stops (its profile 404s), another starts within a day or
+  two at the same score. The bot picks it up within 10 min. Don't alias two
+  accounts that were live at the same time (e.g. `esnuid` /
+  `loke-gustafsson-7128`): their rows would interleave into a zigzag.
+- **`_Directory`** (`db/kattis_db_conn.py`) — the in-memory name ↔ slug index
+  per type, built from one pass over the covering index `idx_<table>_sn` plus
+  `slug_alias`, cached `NAMES_CACHE_SECONDS` (10 min; a stale one is served
+  while one thread reloads; `kattis_cmd.setup` warms it). Everything below is
+  a dict lookup on it — it runs per autocomplete keystroke, so **never query
+  per call** (`test_autocomplete_does_not_query_per_keystroke`).
+  - `resolve(type, text)` → canonical slugs: `Name (slug)` → that account; a
+    display name, current **or earlier**, any case → every account that ever
+    carried it; a slug → that account; else `[]`.
+  - `labels(type, slugs)` → the current display name, as `Name (slug)` when
+    two of the requested slugs would read the same.
+  - `complete_names(type, prefix, limit)` → autocomplete choices, one per
+    account: the name, or `Name (slug)` for a name several accounts carry.
+    Casefolded (Unicode-aware): names starting with the text first, then names
+    where a later word starts with it, then other substring matches and slug
+    prefixes. Every choice resolves to exactly its account.
+  - `split_names(type, text)` → the comma-separated `names` option as tokens,
+    keeping commas that belong to a name ("Birkbeck, University of London") —
+    never a bare `split(',')`.
+- **The 2026-12 backfill** (`migrations/backfill_slugs.py` +
+  `migrations/slug_map.json`, one-off, already run on prod; dry run by default,
+  aborts and rolls back if any row would stay slugless). The map (660 names)
+  was built by hand: later rows with the same name, archived Kattis pages,
+  profile lookups. Things worth knowing when a line looks odd:
+  - `~brians-tjipto-meidianto` is a **placeholder, not a Kattis slug** (no
+    account was ever found; `~` cannot occur in a real slug).
+  - `trucmy18` (old rows of "Khưu Lê Trúc My") and `pajenegod` (old rows of
+    "Björn Martinsson") are **inferred**, not seen directly.
+  - Names shared by two accounts were split by rule (`SPLITS`): Loke
+    Gustafsson by score (<150 → `loke-gustafsson-7128`, else `esnuid`), Ryan
+    Tan by list (global → `ryan-tan10`, Chalmers/Sweden → `ryan-tan5`).
+  - It also decoded HTML entities the scraper had stored verbatim
+    (`Texas A&amp;M University`); `parse_cell` / `parse_user_page` now
+    `html.unescape`. Test: `tests/test_backfill.py`.
 
 ## Scraper (`scraper/scraper.py` + `scraper/__main__.py`)
 
@@ -336,12 +382,11 @@ intent is off). Three layers for the graphing command:
   type**: `/kattis user|uni|country`. Each exposes only its valid `metric`
   choices (user: score/rank; uni: +num_users; country: +num_users/
   num_affiliations) so the metric×type matrix is structural, not runtime.
-  Shared options (in display order): `names` (comma-separated, with autocomplete
-  that completes the last token via `distinct_display_names`; split by
-  `KattisDbConn.split_names`, which keeps commas belonging to a known display
-  name like "Birkbeck, University of London" — never a bare `split(',')`; it
-  reads the DB, so it runs in `_collect`, off the loop. Test:
-  `tests/test_names.py`), `days`, `metric`,
+  Shared options (in display order): `names` (comma-separated names or slugs,
+  with autocomplete that completes the last token via `complete_names`; split
+  by `KattisDbConn.split_names` and resolved to slugs by `resolve`, both in
+  `_collect`, off the loop — see "Identity". Tests: `tests/test_names.py`,
+  `tests/test_collect.py`), `days`, `metric`,
   `scope`, `top`, `log`; `user` also has a native `member:` picker. All three
   subcommands delegate to `_run`. `setup(kattis_conn, user_conn)` wires the DB
   handles. Empty input → caller's `/setname` (user) else top-N **of the chosen
@@ -355,10 +400,17 @@ intent is off). Three layers for the graphing command:
     and differs across contexts, so `_default_scope` returns a concrete scope
     for rank (chalmers for user, global else). `all` is fine for score/#users/
     #unis, which are context-invariant, and merges them via `history`'s dedup.
-  Missing names → public "couldn't find: …" note alongside the graph; errors/
-  personal config are ephemeral.
+  Legend labels are the entities' **current** display names (`labels`), so an
+  old name typed in still gets the new name on its line; a name two plotted
+  accounts share shows as `Name (slug)`. Missing names → public "couldn't
+  find: …" note alongside the graph; errors/personal config are ephemeral.
 - `main.py` — wiring only. Registers the group, `/track-user`, and the
-  ephemeral `/setname` `/whoami` `/forgetme`. `/track-user` takes a slug or a
+  ephemeral `/setname` `/whoami` `/forgetme`. `/setname` (autocompleted)
+  resolves the name and stores **the slug** in `user.db`
+  (`realname(discord_id, realname, shortname)`); a name several accounts share
+  is refused with the `Name (slug)` alternatives; a name nothing matches is
+  kept with `shortname=NULL` and looked up again on every use, so it starts
+  working once that account is scraped. `/track-user` takes a slug or a
   pasted `open.kattis.com/users/<slug>` URL and runs it through
   `user_slug_from_input` (`db/kattis_db_conn.py`) **before** fetching: the slug
   goes straight into a URL and, on success, into `entities` as a tracked user,
@@ -369,18 +421,21 @@ intent is off). Three layers for the graphing command:
   `on_ready` (guarded by `_synced`) so commands work in DMs as well as guilds
   (global publishes can take ~1h to propagate the first time).
 
-`history(mintimestamp, type, names, place)` returns
-`[(display_name, [HistoryRow, ...])]` where `HistoryRow` is a namedtuple
+`history(mintimestamp, type, slugs, place)` returns
+`[(slug, [HistoryRow, ...])]` (rows of an account's earlier slugs folded in) where `HistoryRow` is a namedtuple
 `(timestamp, rank, display_name, score, num_users, num_affiliations)` (N/A
 fields are `None`), letting the plot loop pick a metric by attribute. Rows are
 sorted by `.timestamp`. When `place='all'` it merges contexts and dedups
 observations within 3600s (collapses the per-context duplicates).
 
 **Read-path indexes and plans** (`create_tables`; test: `tests/test_reads.py`):
-- `idx_<table>_dn (display_name)` — `history`'s `IN (...)` lookup.
+- `idx_<table>_sn (shortname, display_name, timestamp)` — `history`'s
+  `shortname IN (...)` lookup, and (as a covering index) the grouped pass that
+  builds `_Directory` (0.15s for users on prod). The old `idx_<table>_dn
+  (display_name)` is dropped by `create_tables`; nothing reads by name.
 - `idx_<table>_ctx_ts (context, timestamp)` — `get_top`, which reads only the
   fresh window (`timestamp >= newest - TOP_FRESH_SECONDS`) of one ranklist and
-  groups it per name, taking `score` as a bare column beside `MAX(timestamp)`
+  groups it per slug, taking `score` as a bare column beside `MAX(timestamp)`
   (SQLite reads it from that latest row). The previous form — group the whole
   context, join back for the score — took **2–3s for users** on prod, i.e.
   most of Discord's 3s budget on every `/kattis` call with `top` or no names;
@@ -389,15 +444,6 @@ observations within 3600s (collapses the per-context duplicates).
   load-bearing: with no ANALYZE stats SQLite otherwise prefers `idx_*_ctx_ts`
   and walks every row of the context(s) for the default all-history window
   (4× slower on prod data). Don't "clean it up".
-
-`distinct_display_names(type, prefix, limit)` backs autocomplete from an
-**in-memory** list of every display name per type (`_all_names`, reloaded at
-most every `NAMES_CACHE_SECONDS` = 10 min; a stale list is served while one
-thread reloads; `kattis_cmd.setup` warms it at startup). It runs per keystroke,
-and a `LIKE` scan each time cost up to ~70ms on prod and queued behind other
-reads on the bot's single shared connection. Matching is casefolded
-(Unicode-aware): names starting with the text first, then names where a later
-word starts with it, then other substring matches. Test: `tests/test_names.py`.
 
 ## Kattis HTML quirks (learned the hard way)
 - Tables are `<table class="table2 ">` (trailing space). They previously had
@@ -466,9 +512,12 @@ units' `ExecStart` points at `services/start*.sh`, so `chmod +x` those too.
 - **Per-affiliation/country aggregate backstop** — if an affiliation drops out
   of `/ranklist/affiliations` top 100 we lose its aggregate score series. Only
   per-*user* backstop exists today.
-- **Slug-keyed bot reads** — migrate `history`/`get_top` and the `realname`
-  table off display-name keying once the Kattis admin slug-dump lands. This
-  fixes rename-breakage and duplicate-display-name conflation.
+- **Slug changes are noticed by hand** — a user changing their slug starts a
+  new line until someone runs `add_alias` (see "Identity"). Detecting "one slug
+  404s, another appears at the same score and name" automatically would close
+  that gap. Likewise the Loke Gustafsson accounts: if Kattis merges
+  `loke-gustafsson-7128` into `esnuid`, do **not** alias them (both were live
+  for years); the small account's line simply ends.
 - **Bot UX** — `/track-user` exists; a fuller tracking UI (list/untrack) could
   follow. (The old `$kattis` parser and its latent bugs — multiple `=`,
   non-numeric `top=`/`days=`, `<@!`-only mentions, `IN ()` — are gone: slash

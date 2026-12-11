@@ -1,8 +1,10 @@
 """The `/kattis` slash command group (user / uni / country) and its glue.
 
 Thin Discord layer: it resolves the requested entities, calls the DB read path
-(`KattisDbConn.history` / `get_top`), and hands a `PlotRequest` + series to the
-pure `plot.render`. All the metric-vs-type validation is structural — each
+(`KattisDbConn.resolve` / `history` / `get_top`), and hands a `PlotRequest` +
+series to the pure `plot.render`. People type display names; everything past
+`resolve` is keyed by Kattis slug, and the legend shows each entity's current
+name. All the metric-vs-type validation is structural — each
 subcommand only offers the metrics valid for its type — so there is no runtime
 combination check.
 
@@ -50,7 +52,7 @@ SCOPE_CHOICES_USER = [Choice(name=s, value=s) for s in ("global", "swe", "chalme
 SCOPE_CHOICES_UNI = [Choice(name=s, value=s) for s in ("global", "swe")]
 
 _BASE_DESC = {
-    "names": "Comma-separated names; autocompletes against tracked names.",
+    "names": "Comma-separated names (or slugs); autocompletes against tracked names.",
     "days": "Only show the last N days (default: all history).",
     "metric": "What to plot (default: score).",
     "top": "Also include the top-N by score in the chosen scope (0 = none).",
@@ -84,7 +86,7 @@ async def _names_autocomplete(interaction: discord.Interaction, current: str):
     head, sep, last = current.rpartition(",")
     # Off the loop: autocomplete has the same 3s deadline as the command.
     matches = await asyncio.to_thread(
-        kattis_conn.distinct_display_names, kind, last.strip(), 25)
+        kattis_conn.complete_names, kind, last.strip(), 25)
     out = []
     for m in matches:
         full = ((head + sep + " ") if sep else "") + m
@@ -94,44 +96,56 @@ async def _names_autocomplete(interaction: discord.Interaction, current: str):
 
 
 def _collect(kind, names, extra, used_top, pscope, days, pmetric):
-    """Blocking kattis.db reads (split_names / get_top / history)
-    -> (requested, series, missing).
+    """Blocking kattis.db reads (split_names / resolve / get_top / history)
+    -> (asked, series, missing).
 
     Runs in a worker thread: on the production DB these scans can exceed
     Discord's 3s interaction deadline, which shows "The application did not
     respond". `names` is the raw comma-separated option (split here because
-    split_names needs the DB to keep commas that belong to a name); `extra` are
-    already-resolved names (a member's /setname). The top-N names are appended
-    last."""
-    requested = []
-    for n in (*kattis_conn.split_names(kind, names), *extra):
-        if n and n not in requested:
-            requested.append(n)
+    split_names needs the name index to keep commas that belong to a name);
+    `extra` are (name, slug-or-None) identities from /setname. The top-N are
+    appended last.
+
+    Each typed token becomes one slug per account it names (a name two
+    accounts share gives two lines). `asked` and `missing` are display
+    strings: the typed text for a token nothing matches, else the label."""
+    slugs, unknown = [], []
+
+    def want(found, text=None):
+        if not found and text is not None and text not in unknown:
+            unknown.append(text)
+        for slug in found:
+            if slug not in slugs:
+                slugs.append(slug)
+
+    for token in kattis_conn.split_names(kind, names):
+        want(kattis_conn.resolve(kind, token), token)
+    for name, slug in extra:
+        want([slug] if slug else kattis_conn.resolve(kind, name), name)
     if used_top > 0:
-        # Pull the top from the chosen scope so the names actually have rows in
-        # it; 'all' isn't a single ranklist, so fall back to the global list.
+        # Pull the top from the chosen scope so the entities actually have rows
+        # in it; 'all' isn't a single ranklist, so fall back to the global list.
         top_ctx = "global" if pscope is Scope.ALL else pscope.value
-        for n in (kattis_conn.get_top(kind, top_ctx, used_top) or []):
-            if n not in requested:
-                requested.append(n)
-    if not requested:
-        return requested, [], []
+        want(kattis_conn.get_top(kind, top_ctx, used_top) or [])
+    if not slugs:
+        return unknown, [], unknown
 
     mint = int((datetime.now() - timedelta(days=days)).timestamp())
-    hist = kattis_conn.history(mint, kind, requested, pscope.value)
+    hist = kattis_conn.history(mint, kind, slugs, pscope.value)
+    label = kattis_conn.labels(kind, slugs)
 
     attr = _METRIC_ATTR[pmetric]
-    series, missing = [], []
-    for name, rows in hist:
+    series, missing = [], list(unknown)
+    for slug, rows in hist:
         # Drop points where the metric is NULL (e.g. historical rows with no
         # num_users) so None never reaches matplotlib.
         pts = [(datetime.fromtimestamp(r.timestamp), getattr(r, attr))
                for r in rows if getattr(r, attr) is not None]
         if pts:
-            series.append((name, pts))
+            series.append((label[slug], pts))
         else:
-            missing.append(name)
-    return requested, series, missing
+            missing.append(label[slug])
+    return unknown + [label[s] for s in slugs], series, missing
 
 
 async def _fail_deferred(interaction, msg):
@@ -148,13 +162,14 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
     # metric/scope arrive as raw choice values (str) or None when omitted.
     pmetric = _METRIC[metric or "score"]
 
-    # Names resolved before the DB is touched (a member's or the caller's
-    # /setname). The typed `names` are split later, in _collect.
+    # (name, slug-or-None) identities read before kattis.db is touched (a
+    # member's or the caller's /setname). The typed `names` are split and
+    # resolved later, in _collect.
     extra = []
     # user_conn lookups are a tiny PK read (and that connection is same-thread
     # only), so they stay on the loop, before the defer, with ephemeral errors.
     if member is not None:
-        rn = user_conn.get_realname(str(member.id))
+        rn = user_conn.get_identity(str(member.id))
         if rn is None:
             await interaction.response.send_message(
                 f"{member.display_name} has no name set — they can use /setname.",
@@ -167,7 +182,7 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
     typed = any(tok.strip() for tok in names.split(","))
     if not typed and not extra and top == 0:
         if kind == "user":
-            rn = user_conn.get_realname(str(interaction.user.id))
+            rn = user_conn.get_identity(str(interaction.user.id))
             if rn:
                 extra.append(rn)
             else:
@@ -255,8 +270,8 @@ def setup(k, u):
     """Wire the DB handles; returns the group for client.tree.add_command()."""
     global kattis_conn, user_conn
     kattis_conn, user_conn = k, u
-    # Load the autocomplete name lists now (~0.1s) so the first keystroke
-    # after a restart doesn't wait on the DB.
+    # Load the name indexes now so the first keystroke after a restart
+    # doesn't wait on the DB.
     for kind in ("user", "uni", "country"):
-        k.distinct_display_names(kind, "", 1)
+        k.complete_names(kind, "", 1)
     return group

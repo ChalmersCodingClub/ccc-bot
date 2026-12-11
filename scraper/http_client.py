@@ -1,3 +1,4 @@
+import html
 import re
 from datetime import datetime
 from urllib.error import HTTPError
@@ -61,7 +62,10 @@ class KattisHttpClient:
             text2 = text.replace('  ', ' ')
             if text2 == text: break
             text = text2
-        return (text, slug)
+        # Kattis escapes text ("Texas A&amp;M University", "L&#039;orange").
+        # Decode AFTER stripping tags, so an escaped "&lt;" stays text. Stored
+        # verbatim until 2026-12, which left such names un-typeable.
+        return (html.unescape(text), slug)
 
     def get_tables(self, webpage, table_class='table2 '):
         """Parse every `<table class="{table_class}">` into rows of

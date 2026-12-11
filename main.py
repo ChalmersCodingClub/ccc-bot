@@ -74,24 +74,55 @@ async def track_user(interaction: discord.Interaction, shortname: str):
     )
 
 
-@client.tree.command(name="setname", description="Map your Discord account to a Kattis display name.")
-@app_commands.describe(name="Your Kattis display name (as it appears on the ranklist).")
+async def _setname_autocomplete(interaction: discord.Interaction, current: str):
+    matches = await asyncio.to_thread(kattis_conn.complete_names, "user", current.strip(), 25)
+    return [app_commands.Choice(name=m[:100], value=m[:100]) for m in matches]
+
+
+@client.tree.command(name="setname", description="Map your Discord account to your Kattis account.")
+@app_commands.describe(name="Your Kattis display name (as it appears on the ranklist), or your slug.")
+@app_commands.autocomplete(name=_setname_autocomplete)
 async def setname(interaction: discord.Interaction, name: str):
-    user_conn.set_realname(str(interaction.user.id), name)
-    await interaction.response.send_message(f"Your name was set to `{name}`!", ephemeral=True)
+    name = name.strip()
+    # Stored as a slug when the name is exactly one known account, so it keeps
+    # working after a rename and can't mean a namesake.
+    slugs = await asyncio.to_thread(kattis_conn.resolve, "user", name)
+    if len(slugs) > 1:
+        label = kattis_conn.labels("user", slugs)
+        options = "\n".join(f"`/setname {label[s]}`" for s in slugs[:10])
+        await interaction.response.send_message(
+            f"Several Kattis accounts are called `{name[:100]}`. Pick yours:\n{options}", ephemeral=True)
+        return
+    if not slugs:
+        # Kept as a bare name: it is looked up again on every use, so it
+        # starts working once that account shows up on a tracked ranklist.
+        user_conn.set_realname(str(interaction.user.id), name)
+        await interaction.response.send_message(
+            f"Your name was set to `{name[:100]}`, but I haven't seen that name on any ranklist "
+            "I track. Check the spelling, or add yourself with `/track-user` and set it again.",
+            ephemeral=True)
+        return
+    slug = slugs[0]
+    current = kattis_conn.labels("user", slugs)[slug]     # their name on Kattis today
+    user_conn.set_realname(str(interaction.user.id), current, slug)
+    await interaction.response.send_message(
+        f"You are now `{current}` (Kattis account `{slug}`)!", ephemeral=True)
 
 
-@client.tree.command(name="whoami", description="Show the Kattis name mapped to your Discord account.")
+@client.tree.command(name="whoami", description="Show the Kattis account mapped to your Discord account.")
 async def whoami(interaction: discord.Interaction):
-    name = user_conn.get_realname(str(interaction.user.id))
-    if name is None:
+    ident = user_conn.get_identity(str(interaction.user.id))
+    if ident is None:
         await interaction.response.send_message(
             "I don't know! Set your name with `/setname`.", ephemeral=True)
+    elif ident[1]:
+        await interaction.response.send_message(
+            f"You are `{ident[0]}` (Kattis account `{ident[1]}`)!", ephemeral=True)
     else:
-        await interaction.response.send_message(f"You are `{name}`!", ephemeral=True)
+        await interaction.response.send_message(f"You are `{ident[0]}`!", ephemeral=True)
 
 
-@client.tree.command(name="forgetme", description="Remove the Kattis name mapped to your Discord account.")
+@client.tree.command(name="forgetme", description="Remove the Kattis account mapped to your Discord account.")
 async def forgetme(interaction: discord.Interaction):
     user_conn.remove_realname(str(interaction.user.id))
     await interaction.response.send_message("You have been forgotten!", ephemeral=True)
