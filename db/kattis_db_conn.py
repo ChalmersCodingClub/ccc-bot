@@ -25,6 +25,10 @@ def _num(s, conv):
 # 10-day ALIVE_WINDOW_SECONDS decay).
 TOP_FRESH_SECONDS = 10 * 86400
 
+# split_names: a display name is assumed to span at most this many
+# comma-separated pieces (i.e. contain at most 3 commas).
+_MAX_NAME_PARTS = 4
+
 # Maps the bot's user-facing type to the obs table that holds it.
 _TABLE_BY_TYPE = {
     'user':    'user_obs',
@@ -565,6 +569,46 @@ class KattisDbConn:
                     else:
                         i += 1
         return r
+
+    def split_names(self, type, text):
+        """Split the bot's comma-separated `names` input into display names,
+        keeping the commas that belong to a name: "Birkbeck, University of
+        London, KTH" -> ["Birkbeck, University of London", "KTH"]. A plain
+        split(',') made every such name (18 affiliations, 6 users in 2026-12)
+        impossible to request, although autocomplete offers them.
+
+        Adjacent pieces are merged when the joined text is a known display name
+        of this type (longest match first); everything else is split as usual.
+        Blank pieces are dropped; duplicates are the caller's business."""
+        parts = [p.strip() for p in text.split(',')]
+        table = _TABLE_BY_TYPE.get(type)
+
+        def joined(i, j):
+            return ', '.join(parts[i:j])
+
+        spans = [(i, j) for i in range(len(parts))
+                 for j in range(i + 2, min(len(parts), i + _MAX_NAME_PARTS) + 1)]
+        known = set()
+        if table is not None:
+            cands = sorted({joined(i, j) for i, j in spans})
+            for k in range(0, len(cands), 500):     # stay under SQLite's variable limit
+                chunk = cands[k:k + 500]
+                known.update(r[0] for r in self.conn.execute(
+                    f'SELECT DISTINCT display_name FROM {table} '
+                    f'WHERE display_name IN ({",".join("?" * len(chunk))})', chunk))
+
+        out, i = [], 0
+        while i < len(parts):
+            for j in range(min(len(parts), i + _MAX_NAME_PARTS), i + 1, -1):
+                if joined(i, j) in known:
+                    out.append(joined(i, j))
+                    i = j
+                    break
+            else:
+                if parts[i]:
+                    out.append(parts[i])
+                i += 1
+        return out
 
     def distinct_display_names(self, type, prefix, limit=25):
         """Autocomplete helper: distinct display names for an entity type whose

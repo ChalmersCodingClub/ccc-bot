@@ -13,6 +13,13 @@ _HREF_RE = re.compile(r'<a [^>]*href="([^"]+)"')
 HTTP_TIMEOUT_SECONDS = 60
 
 
+def _find(page, token, start):
+    i = page.find(token, start)
+    if i < 0:
+        raise ValueError(f'malformed table: no {token!r} after offset {start}')
+    return i
+
+
 class EntityGone(Exception):
     """Raised when a per-entity scrape hits HTTP 404 — the entity no longer
     exists on Kattis and should not have its last_seen_alive bumped."""
@@ -57,30 +64,39 @@ class KattisHttpClient:
         return (text, slug)
 
     def get_tables(self, webpage, table_class='table2 '):
+        """Parse every `<table class="{table_class}">` into rows of
+        parse_cell() tuples. Raises ValueError on a table that is not
+        well-formed (no <tbody>, or an unterminated tbody/tr/td) — the scans
+        are bounded by str.find, so a Kattis markup change is a loud failure.
+        (The old char-by-char loops ran off the end of the page and spun
+        forever instead: no exception, so no fail counter and no restart.)"""
         marker = f' class="{table_class}"'
         tables = []
-        i = 0
-        while i < len(webpage):
-            if webpage.startswith(marker, i):
-                while not webpage.startswith('<tbody>', i): i += 1
-                table = []
+        i = webpage.find(marker)
+        while i >= 0:
+            i = _find(webpage, '<tbody>', i)
+            tbody_end = _find(webpage, '</tbody>', i)
+            table = []
+            while True:
+                i = webpage.find('<tr', i, tbody_end)
+                if i < 0: break
+                row = []
                 while True:
-                    while not webpage.startswith('<tr', i) and not webpage.startswith('</tbody>', i): i += 1
-                    if webpage.startswith('</tbody>', i): break
-                    row = []
-                    while True:
-                        while not webpage.startswith('<td', i) and not webpage.startswith('</tr>', i): i += 1
-                        if webpage.startswith('</tr>', i): break
-                        while webpage[i] != '>': i += 1
-                        i += 1
-                        cell = []
-                        while not webpage.startswith('</td>', i):
-                            cell.append(webpage[i])
-                            i += 1
-                        row.append(self.parse_cell("".join(cell)))
-                    table.append(row)
-                tables.append(table)
-            i += 1
+                    tr_end = _find(webpage, '</tr>', i)
+                    if tr_end > tbody_end:
+                        raise ValueError('malformed table: <tr> not closed before </tbody>')
+                    td = webpage.find('<td', i, tr_end)
+                    if td < 0:
+                        i = tr_end
+                        break
+                    start = _find(webpage, '>', td) + 1
+                    i = _find(webpage, '</td>', start)
+                    if i > tr_end:
+                        raise ValueError('malformed table: <td> not closed before </tr>')
+                    row.append(self.parse_cell(webpage[start:i]))
+                table.append(row)
+            tables.append(table)
+            i = webpage.find(marker, tbody_end + 1)
         return tables
 
     def download_tables(self, url, table_class='table2 '):

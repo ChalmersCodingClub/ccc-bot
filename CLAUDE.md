@@ -140,6 +140,10 @@ stats page is also not scraped (by request — uninteresting).
 - `get_tables(html)` — hand-rolled HTML table parser keyed on
   `class="table2 "`. Returns rows of `(text, slug)` cell tuples.
   `parse_cell` strips tags and extracts the first `<a href>` slug.
+  Every scan is bounded (`str.find`); a table with no `<tbody>` or an
+  unterminated tbody/tr/td raises `ValueError`. Keep it that way: the earlier
+  char-by-char loops ran off the end of such a page and spun forever — no
+  exception, so no fail counter and no restart. Test: `tests/test_tables.py`.
 - Per-URL handlers: `scrape_global_users/affiliations/countries/languages`,
   `scrape_country(slug, context)`, `scrape_affiliation(slug, name, context)`,
   `scrape_user(slug)` (backstop). `scrape_swe`/`scrape_chalmers` are aliases.
@@ -168,10 +172,20 @@ Each tick rebuilds the job list from `entities`:
 
 A job is "due" when its target table's latest matching timestamp is >24h old.
 Each tick evaluates every job's due-check **once**, into a `{name: bool}` map
-(`is_due`) reused for both the pick and the `n_due` count — one DB query per job
-per tick, no second pass. Don't reintroduce a staleness `ORDER BY` in
-`_build_dynamic_jobs`: it adds a correlated `MAX(timestamp)` scan per entity
-(`user_obs` has no `shortname` index) and, worse, see the ordering note below.
+(`is_due`) reused for both the pick and the `n_due` count.
+
+⚠️ **Dynamic due-checks must never query per job.** `_build_dynamic_jobs` reads
+the latest timestamps in two grouped scans per tick (`user_obs GROUP BY context,
+shortname` and `affiliation_obs GROUP BY context`, ~0.8s on prod) and every
+dynamic job's `is_due` is a dict lookup. `user_obs` has no `shortname` index,
+so the old one-`MAX(timestamp)`-query-per-tracked-user was a full scan each:
+with ~1,200 backstop jobs the checks took ~96s per tick, the tick stretched
+from 35s to 2min, only ~690 of ~1,230 daily jobs ran, and chalmers/swe/country
+lists went 30–38h stale (found 2026-12-11; this silently undid the pacing fix
+below). For the same reason don't reintroduce a staleness `ORDER BY` there (a
+correlated scan per entity — and see the ordering note below).
+`test_due_checks_do_not_query_per_job` asserts the query count is independent
+of the job count. (Fixed jobs still run one query each — four per tick.)
 
 `pick_job(jobs, is_due, last_dyn_name)` then runs **one** job:
 - **Fixed jobs first**, in list order, if due.
@@ -213,12 +227,14 @@ Dynamic jobs: `EntityGone` (404) is logged and does *not* bump
 `last_seen_alive` (entity decays after 10 silent days); other transient errors
 are logged and retried next tick. One bad entity never takes down the scraper.
 
-⚠️ The fixed-job counter only counts **exceptions**. A fixed scrape that
-*succeeds* but writes fewer than `FIXED_SCRAPE_MIN_ROWS` rows prints `ok`, never
-clears its own due-check, and — having absolute priority — takes every tick
-forever with the counter untouched and no `sys.exit`. Fixed jobs are deliberately
-exempt from the dynamic round-robin, so nothing else bounds this. Latent, not
-observed.
+**A fixed job must clear its own due-check.** `run_job` re-evaluates a fixed
+job's `is_due` right after its handler returns and raises if it is still due —
+i.e. the scrape "succeeded" but wrote fewer than `FIXED_SCRAPE_MIN_ROWS` rows.
+Without that it would print `ok`, keep absolute priority and take every tick
+forever with the fail counter untouched (fixed jobs are deliberately exempt
+from the dynamic round-robin, so nothing else bounds it). Now it counts toward
+the 10-fail exit like any exception. Dynamic jobs are not checked this way: a
+404 or unranked user legitimately stays due, and the round-robin bounds them.
 
 ### Adding tracking targets
 Manual, via `KattisDbConn.set_flags(kind, shortname, **flags)`. Example:
@@ -315,7 +331,11 @@ intent is off). Three layers for the graphing command:
   choices (user: score/rank; uni: +num_users; country: +num_users/
   num_affiliations) so the metric×type matrix is structural, not runtime.
   Shared options (in display order): `names` (comma-separated, with autocomplete
-  that completes the last token via `distinct_display_names`), `days`, `metric`,
+  that completes the last token via `distinct_display_names`; split by
+  `KattisDbConn.split_names`, which keeps commas belonging to a known display
+  name like "Birkbeck, University of London" — never a bare `split(',')`; it
+  reads the DB, so it runs in `_collect`, off the loop. Test:
+  `tests/test_names.py`), `days`, `metric`,
   `scope`, `top`, `log`; `user` also has a native `member:` picker. All three
   subcommands delegate to `_run`. `setup(kattis_conn, user_conn)` wires the DB
   handles. Empty input → caller's `/setname` (user) else top-N **of the chosen
@@ -373,8 +393,7 @@ scan).
 ## Deployment
 **Claude may deploy to production itself** (`ssh po`, repo at
 `/home/webmaster/ccc-bot`). Code reaches po only via `git pull`, so a deploy
-still needs the change committed + pushed — which, as always, only happens when
-the user asks. Order: **back up the DB first** → `git pull` → install/enable
+needs the change committed + pushed first. Order: **back up the DB first** → `git pull` → install/enable
 any **new** service unit (`sudo cp services/*.service /etc/systemd/system/`,
 `daemon-reload`, `enable --now`) → `services/restart.sh` → tail `journalctl`
 and run `sudo python3 -B -m statusd once cccbot.` from `/opt/progolympstatus`.

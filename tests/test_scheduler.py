@@ -1,6 +1,7 @@
 """Offline tests for the scraper's round-robin job scheduler.
 
-Pure-function tests for `scraper.__main__.pick_job` — no DB, no network.
+Pure-function tests for `scraper.__main__.pick_job`, plus the dynamic jobs'
+due-checks and `run_job` against an in-memory DB. No network.
 Run standalone: `python3 tests/test_scheduler.py` (no pytest dependency).
 
 These lock in the fix for the bug where one unsatisfiable dynamic job (a 404
@@ -12,7 +13,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scraper.__main__ import (Job, pick_job, compute_interval,
+import types
+
+from db import KattisDbConn
+from scraper.__main__ import (Job, pick_job, compute_interval, run_job,
+                              _build_dynamic_jobs,
                               DEFAULT_INTERVAL_SECONDS, JOB_DUE_AFTER_SECONDS)
 
 
@@ -139,6 +144,96 @@ def test_steady_state_staleness_near_due_window():
     old = _simulate_max_staleness(
         lambda n_jobs, n_due: max(30, min(600, 86400 // n_due)))
     assert old > JOB_DUE_AFTER_SECONDS + 12 * 3600, f'old {old / 3600:.1f}h'
+
+
+NOW = 1_800_000_000
+FRESH, STALE = NOW - 3600, NOW - JOB_DUE_AFTER_SECONDS - 3600
+
+
+def _user_row(rank, slug):
+    # (text, slug) cells as get_tables returns them: rank, name, place, affiliation, score
+    return [(str(rank), None), (slug.title(), f'users/{slug}'), ('', None), ('', None), ('1.0', None)]
+
+
+def _aff_row(rank, slug):
+    return [(str(rank), None), (slug, f'affiliations/{slug}'), ('', None), ('5', None), ('1.0', None)]
+
+
+def _dynamic_due(conn):
+    """{job name: is due} for the dynamic jobs, plus how many queries it took."""
+    queries = []
+    conn.conn.set_trace_callback(queries.append)
+    jobs = _build_dynamic_jobs(types.SimpleNamespace(kattis_conn=conn), NOW)
+    due = {j.name: j.is_due(NOW) for j in jobs}
+    conn.conn.set_trace_callback(None)
+    return due, len(queries)
+
+
+def test_dynamic_due_checks():
+    """Each dynamic job is due iff ITS OWN latest observation is >24h old (or
+    absent): a backstop on the user's context='global' rows, a list job on its
+    context's rows."""
+    c = KattisDbConn(':memory:')
+    for sn in ('fresh', 'stale', 'never', 'only-chalmers'):
+        c.set_flags('user', sn, tracked=1)
+    c.add_user_backstop('fresh', 'Fresh', 1, 1.0, FRESH)
+    c.add_user_backstop('stale', 'Stale', 2, 1.0, STALE)
+    c.add_user_backstop('fresh', 'Fresh', 1, 1.0, STALE)   # an older row doesn't matter
+    # Fresh, but in another context: says nothing about the global backstop.
+    c.add_user_rows([_user_row(1, 'only-chalmers')], 'chalmers', FRESH)
+
+    c.set_flags('affiliation', 'chalmers.se', tracked=1, discover_users=1)   # context 'chalmers': fresh
+    c.set_flags('affiliation', 'kth.se', tracked=1, discover_users=1)        # no rows at all
+    c.set_flags('country', 'SWE', tracked=1, discover_affiliations=1)        # context 'swe': stale
+    c.add_affiliation_rows([_aff_row(1, 'kth.se')], 'swe', STALE)
+    c.set_flags('country', 'ISL', observe_users=1)                           # users: fresh
+    c.add_user_rows([_user_row(1, 'isl-user')], 'ISL', FRESH)
+    c.set_flags('country', 'NOR', observe_affiliations=1)                    # affiliations: fresh
+    c.add_affiliation_rows([_aff_row(1, 'uio.no')], 'NOR', FRESH)
+
+    due, _ = _dynamic_due(c)
+    assert due == {
+        'user/fresh': False, 'user/stale': True, 'user/never': True, 'user/only-chalmers': True,
+        'affiliation/chalmers.se': False, 'affiliation/kth.se': True, 'country/SWE': True,
+        'country-observe/ISL': False, 'country-observe/NOR': False,
+    }, due
+
+
+def test_due_checks_do_not_query_per_job():
+    """The due-checks must cost a fixed number of queries, however many jobs
+    there are. One MAX(timestamp) query per tracked user (a full user_obs scan
+    each — no shortname index) took ~96s per tick with ~1,200 users in prod,
+    so only ~690 of ~1,230 daily jobs ran and every list went 30-38h stale."""
+    def n_queries(n_users):
+        c = KattisDbConn(':memory:')
+        for i in range(n_users):
+            c.set_flags('user', f'u{i}', tracked=1)
+            c.set_flags('affiliation', f'a{i}', tracked=1, discover_users=1)
+            c.set_flags('country', f'C{i}', observe_users=1)
+        due, n = _dynamic_due(c)
+        assert len(due) == 3 * n_users and all(due.values())
+        return n
+    assert n_queries(3) == n_queries(60)
+
+
+def test_fixed_job_must_clear_its_due_check():
+    """A fixed scrape that returns normally but leaves its job due (it wrote
+    fewer than FIXED_SCRAPE_MIN_ROWS rows) is a failure, not `ok` — otherwise
+    it holds absolute priority forever with the fail counter untouched."""
+    ran = []
+    still_due = Job('global_users', lambda: ran.append(1), lambda now: True, True)
+    try:
+        run_job(still_due)
+        assert False, 'expected RuntimeError'
+    except RuntimeError as e:
+        assert 'global_users' in str(e)
+    assert ran == [1]
+
+    run_job(Job('global_users', lambda: ran.append(2), lambda now: False, True))
+    # Dynamic jobs are bounded by the round-robin instead (a user who shows
+    # "-" for rank, or an EntityGone, legitimately stays due).
+    run_job(Job('user/a', lambda: ran.append(3), lambda now: True, False))
+    assert ran == [1, 2, 3]
 
 
 def _run_all():

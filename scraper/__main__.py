@@ -75,21 +75,35 @@ def _build_dynamic_jobs(scraper, now_ts):
           AND (last_seen_alive IS NULL OR last_seen_alive > ?)
     ''', (alive_since,)).fetchall()
 
-    def country_due(ctx):
+    # Latest observation per context and per user, from ONE grouped scan per
+    # table — never a MAX(timestamp) query per job. user_obs has no shortname
+    # index, so a per-user query is a full scan: with ~1,200 backstop jobs the
+    # due-checks alone took ~96s per tick (2026-12), stretching the tick from
+    # 35s to 2min so only ~690 of ~1,230 daily jobs ran and every list went
+    # 30-38h stale. Test: tests/test_scheduler.py (query count is asserted).
+    latest_user_ctx, latest_user_global = {}, {}
+    for ctx, sn, t in conn.execute(
+            'SELECT context, shortname, MAX(timestamp) FROM user_obs GROUP BY context, shortname'):
+        if t is None:
+            continue
+        if t > latest_user_ctx.get(ctx, 0):
+            latest_user_ctx[ctx] = t
+        if ctx == 'global' and sn is not None:
+            latest_user_global[sn] = t
+    latest_aff_ctx = dict(conn.execute(
+        'SELECT context, MAX(timestamp) FROM affiliation_obs GROUP BY context'))
+
+    def stale(latest, key):
         def check(now_ts):
-            t = conn.execute(
-                'SELECT MAX(timestamp) FROM affiliation_obs WHERE context=?', (ctx,)
-            ).fetchone()[0]
+            t = latest.get(key)
             return t is None or t < now_ts - JOB_DUE_AFTER_SECONDS
         return check
 
-    def affiliation_due(ctx):
-        def check(now_ts):
-            t = conn.execute(
-                'SELECT MAX(timestamp) FROM user_obs WHERE context=?', (ctx,)
-            ).fetchone()[0]
-            return t is None or t < now_ts - JOB_DUE_AFTER_SECONDS
-        return check
+    def country_due(ctx):       # country scrapes are due-checked on affiliation_obs
+        return stale(latest_aff_ctx, ctx)
+
+    def affiliation_due(ctx):   # ...and anything writing a user toplist on user_obs
+        return stale(latest_user_ctx, ctx)
 
     for kind, sn, dn, du, da in discovery_rows:
         ctx = _context_for(kind, sn)
@@ -134,18 +148,9 @@ def _build_dynamic_jobs(scraper, now_ts):
           AND (last_seen_alive IS NULL OR last_seen_alive > ?)
     ''', (alive_since,)).fetchall()
 
-    def user_backstop_due(sn):
-        def check(now_ts):
-            t = conn.execute(
-                "SELECT MAX(timestamp) FROM user_obs WHERE shortname=? AND context='global'",
-                (sn,)
-            ).fetchone()[0]
-            return t is None or t < now_ts - JOB_DUE_AFTER_SECONDS
-        return check
-
     for sn, dn in user_rows:
         handler = (lambda s=sn: scraper.scrape_user(s))
-        jobs.append(Job(f'user/{sn}', handler, user_backstop_due(sn), False))
+        jobs.append(Job(f'user/{sn}', handler, stale(latest_user_global, sn), False))
 
     return jobs
 
@@ -199,6 +204,19 @@ def compute_interval(n_jobs):
                min(DEFAULT_INTERVAL_SECONDS, COVER_ALL_JOBS_SECONDS // n_jobs))
 
 
+def run_job(job):
+    """Run one job. A fixed job must also clear its own due-check: a ranklist
+    scrape that "succeeds" with fewer than FIXED_SCRAPE_MIN_ROWS rows leaves the
+    job due, and since fixed jobs have absolute priority it would then take
+    every tick forever while printing `ok`. Raising makes it count as a failure,
+    so main()'s consecutive-fail counter exits for a systemd restart."""
+    job.handler()
+    if job.is_fixed and job.is_due(int(time.time())):
+        raise RuntimeError(
+            f'{job.name}: scrape wrote fewer than {FIXED_SCRAPE_MIN_ROWS} rows '
+            f'(still due after running) — layout changed?')
+
+
 def main():
     scraper = Scraper()
     fixed_fails = {}
@@ -222,7 +240,7 @@ def main():
 
         print(f'scraping {job.name}...', flush=True)
         try:
-            job.handler()
+            run_job(job)
             print(f'ok ({job.name})', flush=True)
             if job.is_fixed and fixed_fails.get(job.name):
                 print(f'{job.name}: recovered after {fixed_fails[job.name]} failure(s)', flush=True)

@@ -93,12 +93,20 @@ async def _names_autocomplete(interaction: discord.Interaction, current: str):
     return out
 
 
-def _collect(kind, requested, used_top, pscope, days, pmetric):
-    """Blocking kattis.db reads (get_top / history) -> (series, missing).
+def _collect(kind, names, extra, used_top, pscope, days, pmetric):
+    """Blocking kattis.db reads (split_names / get_top / history)
+    -> (requested, series, missing).
 
     Runs in a worker thread: on the production DB these scans can exceed
     Discord's 3s interaction deadline, which shows "The application did not
-    respond". Mutates `requested` (appends the top-N names)."""
+    respond". `names` is the raw comma-separated option (split here because
+    split_names needs the DB to keep commas that belong to a name); `extra` are
+    already-resolved names (a member's /setname). The top-N names are appended
+    last."""
+    requested = []
+    for n in (*kattis_conn.split_names(kind, names), *extra):
+        if n and n not in requested:
+            requested.append(n)
     if used_top > 0:
         # Pull the top from the chosen scope so the names actually have rows in
         # it; 'all' isn't a single ranklist, so fall back to the global list.
@@ -107,7 +115,7 @@ def _collect(kind, requested, used_top, pscope, days, pmetric):
             if n not in requested:
                 requested.append(n)
     if not requested:
-        return [], []
+        return requested, [], []
 
     mint = int((datetime.now() - timedelta(days=days)).timestamp())
     hist = kattis_conn.history(mint, kind, requested, pscope.value)
@@ -123,7 +131,7 @@ def _collect(kind, requested, used_top, pscope, days, pmetric):
             series.append((name, pts))
         else:
             missing.append(name)
-    return series, missing
+    return requested, series, missing
 
 
 async def _fail_deferred(interaction, msg):
@@ -140,14 +148,9 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
     # metric/scope arrive as raw choice values (str) or None when omitted.
     pmetric = _METRIC[metric or "score"]
 
-    requested, seen = [], set()
-    def add(n):
-        if n and n not in seen:
-            seen.add(n)
-            requested.append(n)
-
-    for tok in names.split(","):
-        add(tok.strip())
+    # Names resolved before the DB is touched (a member's or the caller's
+    # /setname). The typed `names` are split later, in _collect.
+    extra = []
     # user_conn lookups are a tiny PK read (and that connection is same-thread
     # only), so they stay on the loop, before the defer, with ephemeral errors.
     if member is not None:
@@ -157,15 +160,16 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
                 f"{member.display_name} has no name set — they can use /setname.",
                 ephemeral=True)
             return
-        add(rn)
+        extra.append(rn)
 
     # Nothing specified: plot the caller (user subcommand) else top-5 global.
     used_top = top
-    if not requested and top == 0:
+    typed = any(tok.strip() for tok in names.split(","))
+    if not typed and not extra and top == 0:
         if kind == "user":
             rn = user_conn.get_realname(str(interaction.user.id))
             if rn:
-                add(rn)
+                extra.append(rn)
             else:
                 used_top = _TOP_FALLBACK
         else:
@@ -177,8 +181,8 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
     # acknowledged within 3s, and the reads below are not reliably that fast.
     await interaction.response.defer(thinking=True)
     try:
-        series, missing = await asyncio.to_thread(
-            _collect, kind, requested, used_top, pscope, days, pmetric)
+        requested, series, missing = await asyncio.to_thread(
+            _collect, kind, names, extra, used_top, pscope, days, pmetric)
     except Exception as e:
         await _fail_deferred(interaction, f"Failed to read history: {e}")
         return
