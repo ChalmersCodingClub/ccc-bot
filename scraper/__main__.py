@@ -9,6 +9,13 @@ DEFAULT_INTERVAL_SECONDS = 600          # 10 min: ceiling when little is due
 MIN_INTERVAL_SECONDS = 30               # polite floor
 JOB_DUE_AFTER_SECONDS = 24 * 3600
 COVER_ALL_JOBS_SECONDS = JOB_DUE_AFTER_SECONDS // 2  # see compute_interval
+# Most jobs the loop can pace. Past this the interval sits on the 30s floor, a
+# pass over every job no longer fits in COVER_ALL_JOBS_SECONDS, and lists drift
+# past 24h stale; at twice this the jobs cannot all run daily at all. Tracked
+# users only leave by 404ing and /track-user is open to anyone, so the count
+# creeps up — see capacity_warning.
+MAX_PACED_JOBS = COVER_ALL_JOBS_SECONDS // MIN_INTERVAL_SECONDS
+CAPACITY_LOG_EVERY_SECONDS = 3600
 ALIVE_WINDOW_SECONDS = 10 * 86400       # decay after 10 days of silence
 MAX_FIXED_JOB_FAILS = 10
 # A full ranklist scrape writes many rows under one timestamp; the per-user
@@ -204,6 +211,17 @@ def compute_interval(n_jobs):
                min(DEFAULT_INTERVAL_SECONDS, COVER_ALL_JOBS_SECONDS // n_jobs))
 
 
+def capacity_warning(n_jobs):
+    """The log line for a job list too long to pace (see MAX_PACED_JOBS), or
+    None while it fits. The `OVER-CAPACITY` prefix is for monitoring to match:
+    keep it stable."""
+    if n_jobs <= MAX_PACED_JOBS:
+        return None
+    hours = n_jobs * MIN_INTERVAL_SECONDS / 3600
+    return (f'OVER-CAPACITY jobs={n_jobs} max={MAX_PACED_JOBS} pass={hours:.1f}h '
+            f'(a pass over every job should fit in {COVER_ALL_JOBS_SECONDS // 3600}h)')
+
+
 def run_job(job):
     """Run one job. A fixed job must also clear its own due-check: a ranklist
     scrape that "succeeds" with fewer than FIXED_SCRAPE_MIN_ROWS rows leaves the
@@ -221,11 +239,19 @@ def main():
     scraper = Scraper()
     fixed_fails = {}
     last_dyn_name = None  # round-robin cursor over dynamic jobs
+    capacity_logged_at = None
 
     while True:
         now_ts = int(time.time())
         jobs = build_jobs(scraper, now_ts)
         is_due = {j.name: j.is_due(now_ts) for j in jobs}
+
+        # Hourly while it lasts, not per tick.
+        warning = capacity_warning(len(jobs))
+        if warning and (capacity_logged_at is None
+                        or now_ts - capacity_logged_at >= CAPACITY_LOG_EVERY_SECONDS):
+            print(warning, flush=True)
+            capacity_logged_at = now_ts
         job = pick_job(jobs, is_due, last_dyn_name)
 
         if job is None:

@@ -17,7 +17,8 @@ import types
 
 from db import KattisDbConn
 from scraper.__main__ import (Job, pick_job, compute_interval, run_job,
-                              _build_dynamic_jobs,
+                              capacity_warning, _build_dynamic_jobs,
+                              COVER_ALL_JOBS_SECONDS, MAX_PACED_JOBS,
                               DEFAULT_INTERVAL_SECONDS, JOB_DUE_AFTER_SECONDS)
 
 
@@ -234,6 +235,21 @@ def test_fixed_job_must_clear_its_due_check():
     # "-" for rank, or an EntityGone, legitimately stays due).
     run_job(Job('user/a', lambda: ran.append(3), lambda now: True, False))
     assert ran == [1, 2, 3]
+
+
+def test_capacity_warning_marks_where_pacing_breaks():
+    """Silent while a pass over every job fits in COVER_ALL_JOBS_SECONDS, and
+    an OVER-CAPACITY line from the first job count where it no longer does."""
+    def pass_seconds(n):
+        return n * compute_interval(n)
+
+    assert pass_seconds(MAX_PACED_JOBS) <= COVER_ALL_JOBS_SECONDS
+    assert pass_seconds(MAX_PACED_JOBS + 1) > COVER_ALL_JOBS_SECONDS
+    for n in (0, 1, 600, MAX_PACED_JOBS):
+        assert capacity_warning(n) is None, n
+    line = capacity_warning(MAX_PACED_JOBS + 1)
+    assert line.startswith(f'OVER-CAPACITY jobs={MAX_PACED_JOBS + 1} max={MAX_PACED_JOBS} '), line
+    assert capacity_warning(2 * MAX_PACED_JOBS).split()[3] == 'pass=24.0h'
 
 
 def _run_all():

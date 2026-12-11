@@ -271,6 +271,14 @@ swe, uni/country lists, backstops) settled at **~48h** staleness (seen in prod
 until 2026-10-10). `test_steady_state_staleness_near_due_window` simulates the
 loop and asserts both the fix (~24h) and that the old formula fails (~48h).
 
+**Capacity.** The 30s floor paces at most `MAX_PACED_JOBS` (1,440) jobs:
+beyond that a pass over every job takes longer than 12h and lists drift past
+24h stale; at 2,880 the jobs cannot all run daily. Prod had ~1,240 in 2026-12,
+and the count only creeps up (tracked users leave only by 404ing; `/track-user`
+is open to anyone). While over, the loop logs `OVER-CAPACITY jobs=N max=1440
+pass=…h` once an hour (`capacity_warning`) — **keep the prefix stable**. The way
+out is fewer jobs (untrack users) or a lower floor, not pacing by the due count.
+
 **Failure handling**: every HTTP request times out after
 `HTTP_TIMEOUT_SECONDS` (60s, `scraper/http_client.py`) — without it a stalled
 connection hangs a scraper forever with no exception. Fixed jobs use a per-job counter and `sys.exit(1)` after
@@ -377,7 +385,7 @@ intent is off). Three layers for the graphing command:
 - `plot.py` — **pure** render layer. `Metric`/`Scope` enums, `PlotRequest`
   dataclass, `render(req, series) -> PNG bytes`. Uses the OO Matplotlib
   `Figure` API (NOT global `pyplot`) because rendering runs in
-  `asyncio.to_thread`. Offline-testable. Raises `ValueError` on `log`+`nozoom`.
+  `asyncio.to_thread`. Offline-testable.
 - `kattis_cmd.py` — the `/kattis` `app_commands.Group` with **subcommands by
   type**: `/kattis user|uni|country`. Each exposes only its valid `metric`
   choices (user: score/rank; uni: +num_users; country: +num_users/
