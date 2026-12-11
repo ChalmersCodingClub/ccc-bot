@@ -97,7 +97,13 @@ column (problems aren't per-ranklist). Created by `create_tables`
 - `problem_toplist(timestamp, shortname, kind, rank, user_shortname,
   user_display_name, value, language, solved_at)` — `kind` ∈
   `{best_scoring, fastest, shortest}`, **all-languages lists only**. `value`
-  is score / runtime-seconds / byte-length by kind.
+  is score / runtime-seconds / byte-length by kind. Indexed on
+  `(shortname, timestamp)` and, for per-user reads, `(user_shortname, kind)`
+  and `(user_display_name, kind)`.
+
+**Every index lives in `create_tables`.** The two per-user toplist indexes were
+first created by hand on prod and were missing from the code until 2026-12 — a
+rebuilt DB would silently have lost them. If you add one on prod, add it there.
 
 Problems are `entities` rows of `kind='problem'`, all `tracked=1`.
 
@@ -352,7 +358,14 @@ intent is off). Three layers for the graphing command:
   Missing names → public "couldn't find: …" note alongside the graph; errors/
   personal config are ephemeral.
 - `main.py` — wiring only. Registers the group, `/track-user`, and the
-  ephemeral `/setname` `/whoami` `/forgetme`. **Global** `tree.sync()` in
+  ephemeral `/setname` `/whoami` `/forgetme`. `/track-user` takes a slug or a
+  pasted `open.kattis.com/users/<slug>` URL and runs it through
+  `user_slug_from_input` (`db/kattis_db_conn.py`) **before** fetching: the slug
+  goes straight into a URL and, on success, into `entities` as a tracked user,
+  so e.g. `someone?x=1` (same profile, different "slug") would otherwise become
+  a second tracked user with a daily backstop job forever. Other Kattis
+  instances are refused (unrelated users). Test: `tests/test_shortnames.py`.
+  **Global** `tree.sync()` in
   `on_ready` (guarded by `_synced`) so commands work in DMs as well as guilds
   (global publishes can take ~1h to propagate the first time).
 
@@ -362,9 +375,29 @@ intent is off). Three layers for the graphing command:
 fields are `None`), letting the plot loop pick a metric by attribute. Rows are
 sorted by `.timestamp`. When `place='all'` it merges contexts and dedups
 observations within 3600s (collapses the per-context duplicates).
-`distinct_display_names(type, prefix, limit)` backs autocomplete; the `*_obs`
-tables have a `display_name` index for it (and for the `history` `IN (...)`
-scan).
+
+**Read-path indexes and plans** (`create_tables`; test: `tests/test_reads.py`):
+- `idx_<table>_dn (display_name)` — `history`'s `IN (...)` lookup.
+- `idx_<table>_ctx_ts (context, timestamp)` — `get_top`, which reads only the
+  fresh window (`timestamp >= newest - TOP_FRESH_SECONDS`) of one ranklist and
+  groups it per name, taking `score` as a bare column beside `MAX(timestamp)`
+  (SQLite reads it from that latest row). The previous form — group the whole
+  context, join back for the score — took **2–3s for users** on prod, i.e.
+  most of Discord's 3s budget on every `/kattis` call with `top` or no names;
+  now a few ms.
+- ⚠️ `history` writes `+context IN (…) AND +timestamp >= ?`. The unary `+` is
+  load-bearing: with no ANALYZE stats SQLite otherwise prefers `idx_*_ctx_ts`
+  and walks every row of the context(s) for the default all-history window
+  (4× slower on prod data). Don't "clean it up".
+
+`distinct_display_names(type, prefix, limit)` backs autocomplete from an
+**in-memory** list of every display name per type (`_all_names`, reloaded at
+most every `NAMES_CACHE_SECONDS` = 10 min; a stale list is served while one
+thread reloads; `kattis_cmd.setup` warms it at startup). It runs per keystroke,
+and a `LIKE` scan each time cost up to ~70ms on prod and queued behind other
+reads on the bot's single shared connection. Matching is casefolded
+(Unicode-aware): names starting with the text first, then names where a later
+word starts with it, then other substring matches. Test: `tests/test_names.py`.
 
 ## Kattis HTML quirks (learned the hard way)
 - Tables are `<table class="table2 ">` (trailing space). They previously had
@@ -382,8 +415,8 @@ scan).
   subdivisions section. Test: `tests/test_country_page.py`.
 - Scores use thousands-separator commas (`"9,509.5"`). `_num()` strips them
   before `int`/`float`.
-- Per-affiliation pages show **top 50**; global ranklists show **top 100**;
-  languages ~55 (all of them). No pagination available — we take what one page
+- Per-affiliation pages and global ranklists show **top 100** (affiliation
+  pages used to show 50); languages ~60 (all of them). No pagination available — we take what one page
   gives.
 - User profile pages have **no historical data** — only a current snapshot.
   The DB is the only history; there's no way to backfill past rank/score.

@@ -255,4 +255,8 @@ def setup(k, u):
     """Wire the DB handles; returns the group for client.tree.add_command()."""
     global kattis_conn, user_conn
     kattis_conn, user_conn = k, u
+    # Load the autocomplete name lists now (~0.1s) so the first keystroke
+    # after a restart doesn't wait on the DB.
+    for kind in ("user", "uni", "country"):
+        k.distinct_display_names(kind, "", 1)
     return group

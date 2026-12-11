@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db import KattisDbConn
-from db.kattis_db_conn import ScrapeRejected, shortname_from_href
+from db.kattis_db_conn import ScrapeRejected, shortname_from_href, user_slug_from_input
 from problem_scraper.scraper import ProblemScraper
 
 
@@ -31,6 +31,44 @@ def test_shortname_from_href():
            ('affiliation', 'users/chalmers.se')]
     for kind, href in bad:
         assert shortname_from_href(kind, href) is None, (kind, href)
+
+
+def test_user_slug_from_input():
+    """What /track-user accepts. The slug goes straight into a profile URL and,
+    on success, into `entities` as a tracked user — so anything that isn't
+    exactly one slug must be refused up front."""
+    ok = {
+        'joshua-andersson': 'joshua-andersson',
+        '  joshua-andersson \n': 'joshua-andersson',
+        'Joshua-Andersson': 'joshua-andersson',
+        'e0134149': 'e0134149',
+        '.vince': '.vince',
+        'ekis.sjolund-at-gmail.com': 'ekis.sjolund-at-gmail.com',
+        'users/joshua-andersson': 'joshua-andersson',
+        '/users/joshua-andersson/': 'joshua-andersson',
+        'https://open.kattis.com/users/joshua-andersson': 'joshua-andersson',
+        'http://open.kattis.com/users/joshua-andersson/': 'joshua-andersson',
+        'open.kattis.com/users/joshua-andersson': 'joshua-andersson',
+        'HTTPS://Open.Kattis.com/users/Joshua-Andersson': 'joshua-andersson',
+        'https://open.kattis.com/users/joshua-andersson?tab=submissions': 'joshua-andersson',
+        'https://open.kattis.com/users/joshua-andersson#top': 'joshua-andersson',
+    }
+    for text, slug in ok.items():
+        assert user_slug_from_input(text) == slug, text
+    bad = ['', '   ', '.', '..', 'users/..', 'https://open.kattis.com/', 'https://open.kattis.com/users/..',
+           'joshua andersson', 'a/b', 'users/a/submissions', '../problems/hello',
+           'https://open.kattis.com/users/a/submissions',
+           'https://open.kattis.com/problems/hello',
+           'https://kth.kattis.com/users/joshua-andersson',     # another Kattis instance
+           'https://evil.example/users/joshua-andersson',
+           'https://open.kattis.com.evil.example/users/joshua-andersson',
+           'joshua-andersson%3Fx', 'joshua_andersson', 'jöshua', 'a b?x=1']
+    for text in bad:
+        assert user_slug_from_input(text) is None, text
+    # A query string is dropped, never kept as part of the slug.
+    assert user_slug_from_input('joshua-andersson?x=1') == 'joshua-andersson'
+    # No slug after `users/`: read as the (non-existent) user 'users' -> a 404.
+    assert user_slug_from_input('https://open.kattis.com/users/') == 'users'
 
 
 def _user_row(rank, name, href, score):

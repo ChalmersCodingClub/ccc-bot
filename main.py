@@ -5,6 +5,7 @@ from discord.ext import commands
 
 import db
 import kattis_cmd
+from db.kattis_db_conn import user_slug_from_input
 from scraper import Scraper
 from scraper.scraper import EntityGone
 
@@ -41,11 +42,21 @@ async def on_ready():
     print('synced slash commands globally', flush=True)
 
 
-@client.tree.command(name="track-user", description="Start tracking a Kattis user by URL slug.")
-@app_commands.describe(shortname="The user's Kattis URL slug, e.g. 'joshua-andersson' from https://open.kattis.com/users/joshua-andersson")
+@client.tree.command(name="track-user", description="Start tracking a Kattis user by profile URL or slug.")
+@app_commands.describe(shortname="Profile URL (https://open.kattis.com/users/joshua-andersson) or just the slug (joshua-andersson)")
 async def track_user(interaction: discord.Interaction, shortname: str):
     await interaction.response.defer(ephemeral=True)
-    shortname = shortname.strip().lstrip('/').removeprefix('users/').strip('/')
+    typed = shortname
+    shortname = user_slug_from_input(typed)
+    if shortname is None:
+        # Refused before any request: see user_slug_from_input.
+        await interaction.followup.send(
+            f"`{typed[:100]}` isn't a Kattis user. Paste their profile URL "
+            "(`https://open.kattis.com/users/joshua-andersson`) or just the "
+            "slug at the end of it (`joshua-andersson`).",
+            ephemeral=True,
+        )
+        return
     try:
         await asyncio.to_thread(scraper.scrape_user, shortname)
     except EntityGone:

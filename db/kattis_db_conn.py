@@ -3,6 +3,7 @@ import functools
 import re
 import sqlite3
 import threading
+import time
 from collections import namedtuple
 from datetime import datetime
 
@@ -28,6 +29,11 @@ TOP_FRESH_SECONDS = 10 * 86400
 # split_names: a display name is assumed to span at most this many
 # comma-separated pieces (i.e. contain at most 3 commas).
 _MAX_NAME_PARTS = 4
+
+# distinct_display_names serves autocomplete from an in-memory list of every
+# display name, reloaded from the DB at most this often. New names only appear
+# when a scrape first sees them (daily), so a few minutes' lag is invisible.
+NAMES_CACHE_SECONDS = 600
 
 # Maps the bot's user-facing type to the obs table that holds it.
 _TABLE_BY_TYPE = {
@@ -94,6 +100,8 @@ class KattisDbConn:
         self.conn.execute('PRAGMA journal_mode = WAL')
         self._tx_lock = threading.RLock()
         self._tx_depth = 0
+        self._names = {}                    # type -> (loaded_at, [(folded, name)])
+        self._names_lock = threading.Lock()
         self.create_tables()
 
     @contextlib.contextmanager
@@ -258,10 +266,18 @@ class KattisDbConn:
         )
         self.conn.execute('CREATE INDEX IF NOT EXISTS idx_problem_obs_sn_ts ON problem_obs (shortname, timestamp)')
         self.conn.execute('CREATE INDEX IF NOT EXISTS idx_problem_toplist_sn_ts ON problem_toplist (shortname, timestamp)')
-        # Speeds the bot's history() `display_name IN (...)` reads and the
-        # per-keystroke autocomplete `LIKE` scans (distinct_display_names).
+        # Per-user toplist reads ("which problems does X hold the fastest
+        # solution on"). Created by hand on prod first; kept here so a rebuilt
+        # DB has them too.
+        self.conn.execute('CREATE INDEX IF NOT EXISTS idx_problem_toplist_user_sn ON problem_toplist (user_shortname, kind)')
+        self.conn.execute('CREATE INDEX IF NOT EXISTS idx_problem_toplist_user_dn ON problem_toplist (user_display_name, kind)')
         for t in ('user_obs', 'affiliation_obs', 'country_obs'):
+            # history()'s `display_name IN (...)` reads, and the name list
+            # behind autocomplete (distinct_display_names).
             self.conn.execute(f'CREATE INDEX IF NOT EXISTS idx_{t}_dn ON {t} (display_name)')
+            # get_top: "the last few days of one ranklist" as a range scan
+            # instead of a pass over the whole table (3s -> <10ms for users).
+            self.conn.execute(f'CREATE INDEX IF NOT EXISTS idx_{t}_ctx_ts ON {t} (context, timestamp)')
 
     # ---- write path ----------------------------------------------------------
     #
@@ -544,11 +560,15 @@ class KattisDbConn:
         build = _HISTORY_ROW_BUILDER[type]
         qs_names = ','.join('?' * len(names))
         qs_ctx = ','.join('?' * len(contexts))
+        # The unary `+` keeps the planner on the display_name index. Without
+        # it SQLite prefers idx_*_ctx_ts (context, timestamp), which for the
+        # default all-history window walks every row of the context(s) to find
+        # a handful of names (measured 4x slower on prod data).
         raw = self.conn.execute(
             f'SELECT {cols} FROM {table} '
             f'WHERE display_name IN ({qs_names}) '
-            f'AND context IN ({qs_ctx}) '
-            f'AND timestamp >= ?',
+            f'AND +context IN ({qs_ctx}) '
+            f'AND +timestamp >= ?',
             (*names, *contexts, mintimestamp)
         ).fetchall()
         rows = [build(x) for x in raw]
@@ -610,29 +630,61 @@ class KattisDbConn:
                 i += 1
         return out
 
-    def distinct_display_names(self, type, prefix, limit=25):
-        """Autocomplete helper: distinct display names for an entity type whose
-        name starts with `prefix` (case-insensitive). Empty prefix returns an
-        arbitrary `limit` of them. `limit` enforces Discord's 25-choice cap."""
+    def _all_names(self, type):
+        """[(casefolded, display_name)] for every name of this type, sorted,
+        cached for NAMES_CACHE_SECONDS. A stale list is served while another
+        thread reloads it, so only the very first call waits on the DB."""
         table = _TABLE_BY_TYPE.get(type)
         if table is None:
             return []
-        if prefix:
-            # Build the pattern in Python (bound param) and escape LIKE
-            # wildcards in the user-typed prefix. Avoids relying on SQLite's
-            # double-quoted-string fallback for the '%'. LIKE is already
-            # ASCII case-insensitive, so no COLLATE is needed.
-            esc = prefix.replace('\\', r'\\').replace('%', r'\%').replace('_', r'\_')
+        entry = self._names.get(type)
+        if entry and time.monotonic() - entry[0] < NAMES_CACHE_SECONDS:
+            return entry[1]
+        if not self._names_lock.acquire(blocking=entry is None):
+            return entry[1]         # someone else is reloading; stale is fine
+        try:
+            fresh = self._names.get(type)
+            if fresh is not entry:  # reloaded while we waited for the lock
+                return fresh[1]
             rows = self.conn.execute(
-                f"SELECT DISTINCT display_name FROM {table} "
-                f"WHERE display_name LIKE ? ESCAPE '\\' LIMIT ?",
-                (esc + '%', limit)
+                f'SELECT DISTINCT display_name FROM {table} WHERE display_name IS NOT NULL'
             ).fetchall()
-        else:
-            rows = self.conn.execute(
-                f'SELECT DISTINCT display_name FROM {table} LIMIT ?', (limit,)
-            ).fetchall()
-        return [x[0] for x in rows]
+            names = sorted((r[0].casefold(), r[0]) for r in rows)
+            self._names[type] = (time.monotonic(), names)
+            return names
+        finally:
+            self._names_lock.release()
+
+    def distinct_display_names(self, type, prefix, limit=25):
+        """Autocomplete helper: up to `limit` display names of an entity type
+        matching `prefix`, case-insensitively (Unicode-aware: "åke" finds
+        "Åke"). Names starting with it come first, then names where a later
+        word starts with it ("andersson" finds "Joshua Andersson"), then any
+        other substring match; alphabetical within each group. An empty prefix
+        returns the first `limit` names. `limit` enforces Discord's 25-choice
+        cap.
+
+        Served from memory (_all_names): this runs on every keystroke, and a
+        LIKE scan per keystroke cost up to ~70ms each on prod and queued
+        behind other reads on the bot's shared connection."""
+        names = self._all_names(type)
+        q = prefix.casefold().strip()
+        if not q:
+            return [name for _, name in names[:limit]]
+        starts, word, inside = [], [], []
+        for folded, name in names:
+            i = folded.find(q)
+            if i < 0:
+                continue
+            if i == 0:
+                starts.append(name)
+                if len(starts) == limit:
+                    break           # sorted input: no better match can follow
+            elif (' ' + q) in folded:
+                word.append(name)
+            else:
+                inside.append(name)
+        return (starts + word + inside)[:limit]
 
     def get_top(self, type, place, cnt):
         table = _TABLE_BY_TYPE.get(type)
@@ -654,14 +706,16 @@ class KattisDbConn:
         ).fetchone()[0]
         if newest is None:
             return []
+        # Only rows from the fresh window are read (a range scan of
+        # idx_*_ctx_ts), then grouped per name. `score` is a bare column next
+        # to MAX(timestamp), which SQLite takes from that latest row. The old
+        # form — group the whole context, join back for the score — took 2-3s
+        # for users on prod; this takes a few ms.
         rows = self.conn.execute(
-            f'SELECT u.display_name, u.score FROM {table} u '
-            f'JOIN (SELECT display_name, MAX(timestamp) AS mt FROM {table} '
-            f'      WHERE context=? GROUP BY display_name HAVING mt >= ?) m '
-            f'  ON m.display_name=u.display_name AND m.mt=u.timestamp '
-            f'WHERE u.context=? '
-            f'ORDER BY u.score DESC LIMIT ?',
-            (place, newest - TOP_FRESH_SECONDS, place, cnt)
+            f'SELECT display_name, score, MAX(timestamp) FROM {table} '
+            f'WHERE context=? AND timestamp >= ? '
+            f'GROUP BY display_name ORDER BY score DESC LIMIT ?',
+            (place, newest - TOP_FRESH_SECONDS, cnt)
         ).fetchall()
         return [x[0] for x in rows]
 
@@ -689,6 +743,27 @@ def shortname_from_href(kind, href):
     exactly a `kind` entity link (or is None)."""
     m = _SHORTNAME_RE[kind].fullmatch(href or '')
     return m.group(1) if m else None
+
+
+# What /track-user accepts: a bare slug, `users/<slug>`, or a pasted profile
+# URL (scheme optional, trailing slash / query / fragment ignored). Only
+# open.kattis.com: other Kattis instances have their own, unrelated users.
+_USER_INPUT_RE = re.compile(
+    r'(?:(?:https?://)?open\.kattis\.com/)?/?(?:users/)?([a-z0-9.-]+)/?(?:[?#]\S*)?',
+    re.IGNORECASE)
+
+
+def user_slug_from_input(text):
+    """The user slug in what someone typed or pasted into /track-user, or None
+    if it isn't one. Slugs are lowercase letters, digits, `-` and `.` (as in
+    `.vince`, `ekis.sjolund-at-gmail.com`); input is lowercased. Anything else must be refused before it is fetched: the slug
+    goes straight into a URL, and e.g. `someone?x=1` would load the same
+    profile and be stored as a second tracked user (a daily backstop job, for
+    good)."""
+    m = _USER_INPUT_RE.fullmatch(text.strip())
+    if not m or not m.group(1).strip('.'):      # "." / ".." are path segments, not slugs
+        return None
+    return m.group(1).lower()
 
 
 class ScrapeRejected(Exception):
