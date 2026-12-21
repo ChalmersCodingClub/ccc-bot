@@ -19,7 +19,9 @@ intents = discord.Intents.default()
 
 # Slash-only bot: there are no prefix commands, so the prefix is a harmless
 # sentinel (and message_content stays off).
-client = commands.Bot(command_prefix=commands.when_mentioned, help_command=None, intents=intents)
+# Replies echo what people typed, so none may ping (applies to followups too).
+client = commands.Bot(command_prefix=commands.when_mentioned, help_command=None, intents=intents,
+                      allowed_mentions=discord.AllowedMentions.none())
 
 client.tree.add_command(kattis_cmd.setup(kattis_conn, user_conn))
 
@@ -55,13 +57,18 @@ async def track_user(interaction: discord.Interaction, shortname: str):
         await asyncio.to_thread(scraper.scrape_user, shortname)
     except EntityGone:
         await interaction.followup.send(
-            f"No Kattis user with slug `{shortname}`. Check the URL on their profile page.",
+            f"No Kattis user with slug `{shortname[:100]}`. Check the URL on their profile page.",
             ephemeral=True,
         )
         return
     except Exception as e:
-        await interaction.followup.send(f"Error checking `{shortname}`: {e}", ephemeral=True)
+        await interaction.followup.send(
+            kattis_cmd.clip(f"Error checking `{shortname[:100]}`: {e}"),
+            ephemeral=True)
         return
+    # The scrape wrote through its own connection; without this, /setname and
+    # autocomplete wouldn't know the account for up to NAMES_CACHE_SECONDS.
+    await asyncio.to_thread(kattis_conn.forget_names, "user")
     await interaction.followup.send(
         f"Now tracking `{shortname}`. Their score will be scraped daily.",
         ephemeral=True,
@@ -70,7 +77,7 @@ async def track_user(interaction: discord.Interaction, shortname: str):
 
 async def _setname_autocomplete(interaction: discord.Interaction, current: str):
     matches = await asyncio.to_thread(kattis_conn.complete_names, "user", current.strip(), 25)
-    return [app_commands.Choice(name=m[:100], value=m[:100]) for m in matches]
+    return kattis_cmd.choices(matches)
 
 
 @client.tree.command(name="setname", description="Map your Discord account to your Kattis account.")
@@ -113,7 +120,7 @@ async def whoami(interaction: discord.Interaction):
         await interaction.response.send_message(
             f"You are `{ident[0]}` (Kattis account `{ident[1]}`)!", ephemeral=True)
     else:
-        await interaction.response.send_message(f"You are `{ident[0]}`!", ephemeral=True)
+        await interaction.response.send_message(f"You are `{ident[0][:100]}`!", ephemeral=True)
 
 
 @client.tree.command(name="forgetme", description="Remove the Kattis account mapped to your Discord account.")

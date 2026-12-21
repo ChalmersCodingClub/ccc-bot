@@ -60,7 +60,9 @@ def render(req: PlotRequest, series: Series) -> bytes:
             continue
         xs = [p[0] for p in points]
         ys = [p[1] for p in points]
-        ax.plot(xs, ys, label=label)
+        # A line through one point draws nothing: without a marker, a user
+        # tracked today gets a blank graph.
+        ax.plot(xs, ys, label=label, marker="o" if len(points) == 1 else None)
         n_lines += 1
 
     ax.set_ylabel(req.metric.value)

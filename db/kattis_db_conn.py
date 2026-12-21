@@ -709,7 +709,8 @@ class KattisDbConn:
             return entry[1]         # someone else is reloading; stale is fine
         try:
             fresh = self._dirs.get(type)
-            if fresh is not entry:  # reloaded while we waited for the lock
+            # Reloaded while we waited for the lock (None: forget_names dropped it).
+            if fresh is not None and fresh is not entry:
                 return fresh[1]
             # One pass over the covering index idx_<table>_sn.
             rows = self.conn.execute(
@@ -724,6 +725,14 @@ class KattisDbConn:
             return d
         finally:
             self._dirs_lock.release()
+
+    def forget_names(self, type):
+        """Drop the cached _Directory so the next lookup reads the DB. For a
+        name written just now that the user will look up at once (/track-user
+        then /setname). Waits for a reload in progress, which may have read
+        the DB before that write."""
+        with self._dirs_lock:
+            self._dirs.pop(type, None)
 
     def resolve(self, type, text):
         """The slug(s) one typed token means, [] if it is nothing we know:

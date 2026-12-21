@@ -4,10 +4,12 @@ series, which is everything `/kattis` does between Discord and the plot.
 Needs discord.py (kattis_cmd imports it); skipped where it isn't installed.
 Run standalone: `python3 tests/test_collect.py` (no pytest dependency).
 """
+import asyncio
 import contextlib
 import io
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -91,6 +93,49 @@ def test_setname_identity_and_top():
     asked, _, _ = _collect(top=5, scope=Scope.CHALMERS)
     assert asked == ['Ryan Tan', 'Stefan Karlsson']
     assert _collect(top=3)[0] == ['Ryan Tan', 'Stefan Karlsson', 'Bo, Ek']     # 'all' -> global list
+
+
+class _Interaction:
+    """The few parts of discord.Interaction that kattis_cmd touches."""
+
+    def __init__(self, command='user'):
+        self.command = SimpleNamespace(name=command)
+        self.user = SimpleNamespace(id=1)
+        self.response = SimpleNamespace(defer=self._noop)
+        self.followup = SimpleNamespace(send=self._send)
+        self.sent = []
+
+    async def _noop(self, **kw):
+        pass
+
+    delete_original_response = _noop
+
+    async def _send(self, content=None, **kw):
+        self.sent.append((content, kw))
+
+
+def test_autocomplete_never_cuts_a_name():
+    _conn()
+
+    def ac(text):
+        return [c.value for c in asyncio.run(kattis_cmd._names_autocomplete(_Interaction(), text))]
+
+    assert ac('Bo, Ek, stef') == ['Bo, Ek, Stefan Karlsson']
+    fits = 'x' * (100 - len(', Stefan Karlsson'))
+    assert ac(fits + ', stef') == [fits + ', Stefan Karlsson']
+    assert ac(fits + 'x, stef') == []       # was offered as "..., Stefan Karlsso"
+
+
+def test_replies_fit_discord():
+    _conn()
+    unknown = ', '.join(f'nobody at all {i}' for i in range(400))
+    # With a graph (public "couldn't find" note), and with nothing to show.
+    for names in ('Stefan, ' + unknown, unknown):
+        it = _Interaction()
+        asyncio.run(kattis_cmd._run(it, 'user', names, 10 ** 5, None, None, 0, False))
+        (content, kw), = it.sent
+        assert len(content) == 2000 and content.endswith('…'), len(content)
+        assert ('file' in kw) == names.startswith('Stefan')
 
 
 def _run_all():

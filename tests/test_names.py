@@ -147,6 +147,18 @@ def test_autocomplete_does_not_query_per_keystroke():
     assert c.complete_names('user', 'a') == ['Ada', 'Alva']
 
 
+def test_forget_names_shows_a_new_account_at_once():
+    """/track-user then /setname: the cached index must not hide the account."""
+    c = KattisDbConn(':memory:')
+    _users(c, ['Ada'])
+    assert c.resolve('user', 'Alva') == []      # index loaded and cached
+    _users(c, ['Alva'], ts=2000)
+    assert c.resolve('user', 'Alva') == []
+    c.forget_names('user')
+    assert c.resolve('user', 'Alva') == ['alva']
+    c.forget_names('uni')                       # never loaded: no error
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     for t in tests:

@@ -63,6 +63,10 @@ _USER_DESC = {**_BASE_DESC, **_SCOPE_DESC, "member": "A Discord member; uses the
 _UNI_DESC = {**_BASE_DESC, **_SCOPE_DESC}
 _COUNTRY_DESC = _BASE_DESC
 
+# Discord's caps on a message and on a Choice's name/value.
+_MESSAGE_MAX = 2000
+_CHOICE_MAX = 100
+
 _DEFAULT_DAYS = 10 ** 5
 _TOP_FALLBACK = 5  # used when nothing is specified
 
@@ -80,6 +84,17 @@ def _default_scope(kind, metric):
 group = app_commands.Group(name="kattis", description="Plot Kattis ranklist history.")
 
 
+def clip(text):
+    """`text` cut to what Discord accepts as one message (longer is an error)."""
+    return text if len(text) <= _MESSAGE_MAX else text[:_MESSAGE_MAX - 1] + "…"
+
+
+def choices(values):
+    """Autocomplete choices. A value over Discord's cap is left out, not cut:
+    a cut name matches nobody once it is submitted."""
+    return [Choice(name=v, value=v) for v in values if len(v) <= _CHOICE_MAX]
+
+
 async def _names_autocomplete(interaction: discord.Interaction, current: str):
     # Complete only the last comma-separated token, preserving what's typed.
     kind = interaction.command.name  # 'user' | 'uni' | 'country'
@@ -87,12 +102,8 @@ async def _names_autocomplete(interaction: discord.Interaction, current: str):
     # Off the loop: autocomplete has the same 3s deadline as the command.
     matches = await asyncio.to_thread(
         kattis_conn.complete_names, kind, last.strip(), 25)
-    out = []
-    for m in matches:
-        full = ((head + sep + " ") if sep else "") + m
-        full = full[:100]  # Discord's Choice name/value cap
-        out.append(Choice(name=full, value=full))
-    return out
+    typed = (head + sep + " ") if sep else ""
+    return choices(typed + m for m in matches)
 
 
 def _collect(kind, names, extra, used_top, pscope, days, pmetric):
@@ -155,7 +166,7 @@ async def _fail_deferred(interaction, msg):
         await interaction.delete_original_response()
     except discord.HTTPException:
         pass
-    await interaction.followup.send(msg, ephemeral=True)
+    await interaction.followup.send(clip(msg), ephemeral=True)
 
 
 async def _run(interaction, kind, names, days, metric, scope, top, log, member=None):
@@ -216,9 +227,9 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
         png = await asyncio.to_thread(plot.render, req, series)
     except Exception as e:
         # Already deferred (public "thinking…"); we MUST follow up or it hangs.
-        await interaction.followup.send(f"Failed to render the graph: {e}")
+        await interaction.followup.send(clip(f"Failed to render the graph: {e}"))
         return
-    content = ("couldn't find: " + ", ".join(missing)) if missing else None
+    content = clip("couldn't find: " + ", ".join(missing)) if missing else None
     await interaction.followup.send(
         content=content, file=discord.File(io.BytesIO(png), filename="graph.png"))
 
