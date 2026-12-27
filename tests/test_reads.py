@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db import KattisDbConn
-from db.kattis_db_conn import TOP_FRESH_SECONDS
+from db.kattis_reads import TOP_FRESH_SECONDS
 
 DAY = 86400
 T = 1_800_000_000

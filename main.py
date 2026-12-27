@@ -9,9 +9,11 @@ from db.kattis_db_conn import user_slug_from_input
 from scraper import Scraper
 from scraper.scraper import EntityGone
 
-kattis_conn = db.KattisDbConn("db/kattis.db")
-user_conn = db.UserDbConn("db/user.db")
+# First, because it creates or migrates kattis.db. It is only for /track-user;
+# everything the bot shows goes through the read-only connection.
 scraper = Scraper()
+kattis_conn = db.KattisReader("db/kattis.db")
+user_conn = db.UserDbConn("db/user.db")
 
 # No prefix commands any more — message_content (a privileged intent) is no
 # longer needed.

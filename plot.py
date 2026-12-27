@@ -7,7 +7,6 @@ bytes, so it is unit-testable offline. Uses the object-oriented Matplotlib
 concurrent `/kattis` invocations.
 """
 
-import enum
 import io
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,23 +14,15 @@ from datetime import datetime
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
+from graph_data import Metric, Scope
+
 # Above this many lines the legend clutters more than it helps, so it's hidden.
 _LEGEND_MAX_LINES = 10
 
-
-class Metric(enum.Enum):
-    # value doubles as the y-axis label.
-    SCORE = "Score"
-    RANK = "Rank"
-    NUM_USERS = "#users"
-    NUM_AFFILIATIONS = "#unis"
-
-
-class Scope(enum.Enum):
-    GLOBAL = "global"
-    SWE = "swe"
-    CHALMERS = "chalmers"
-    ALL = "all"
+_Y_LABEL = {
+    Metric.SCORE: "Score", Metric.RANK: "Rank",
+    Metric.NUM_USERS: "#users", Metric.NUM_AFFILIATIONS: "#unis",
+}
 
 
 @dataclass(frozen=True)
@@ -65,7 +56,7 @@ def render(req: PlotRequest, series: Series) -> bytes:
         ax.plot(xs, ys, label=label, marker="o" if len(points) == 1 else None)
         n_lines += 1
 
-    ax.set_ylabel(req.metric.value)
+    ax.set_ylabel(_Y_LABEL[req.metric])
     if req.metric is not Metric.SCORE:
         ax.yaxis.set_major_locator(MaxNLocator(integer=True))  # only integer ticks
     if req.metric is Metric.RANK:

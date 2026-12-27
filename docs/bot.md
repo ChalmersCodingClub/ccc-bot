@@ -2,22 +2,27 @@
 
 The rules to follow are in `CLAUDE.md`.
 
-## Bot (`main.py` + `kattis_cmd.py` + `plot.py`)
+## Bot (`main.py` + `kattis_cmd.py` + `graph_data.py` + `plot.py`)
 
 **Slash-only** (the legacy `$`-prefix commands were removed; `message_content`
-intent is off). Three layers for the graphing command:
-- `plot.py` — **pure** render layer. `Metric`/`Scope` enums, `PlotRequest`
-  dataclass, `render(req, series) -> PNG bytes`. Uses the OO Matplotlib
-  `Figure` API (NOT global `pyplot`) because rendering runs in
+intent is off). Four layers for the graphing command:
+- `graph_data.py` — what a graph shows, for any frontend (no Discord, no
+  matplotlib; `tests/test_collect.py` checks that). `Metric`/`Scope` enums,
+  which of them exist per type (`METRICS`, `SCOPES`), `default_scope`, and
+  `collect(conn, kind, names, extra, top, scope, days, metric)` →
+  `(asked, series, missing)`. Blocking, so run it off the event loop.
+- `plot.py` — **pure** render layer. `PlotRequest` dataclass,
+  `render(req, series) -> PNG bytes`. Uses the OO Matplotlib `Figure` API (NOT global `pyplot`) because rendering runs in
   `asyncio.to_thread`. Offline-testable.
 - `kattis_cmd.py` — the `/kattis` `app_commands.Group` with **subcommands by
   type**: `/kattis user|uni|country`. Each exposes only its valid `metric`
-  choices (user: score/rank; uni: +num_users; country: +num_users/
-  num_affiliations) so the metric×type matrix is structural, not runtime.
+  choices (from `METRICS`; user: score/rank; uni: +num_users; country:
+  +num_users/num_affiliations) so the metric×type matrix is structural, not
+  runtime.
   Shared options (in display order): `names` (comma-separated names or slugs,
   with autocomplete that completes the last token via `complete_names`; split
   by `KattisDbConn.split_names` and resolved to slugs by `resolve`, both in
-  `_collect`, off the loop — see "Identity". Tests: `tests/test_names.py`,
+  `graph_data.collect`, off the loop — see "Identity". Tests: `tests/test_names.py`,
   `tests/test_collect.py`), `days`, `metric`,
   `scope`, `top`, `log`; `user` also has a native `member:` picker. All three
   subcommands delegate to `_run`. `setup(kattis_conn, user_conn)` wires the DB
@@ -25,11 +30,11 @@ intent is off). Three layers for the graphing command:
   scope** (not always global). The legend auto-shows for ≤10 lines
   (`plot._LEGEND_MAX_LINES`); no manual toggle.
   - **`scope` choices are restricted per type** to the ranklists that exist
-    (`_allowed_contexts`): user g/swe/chalmers, uni g/swe, country none (global
-    only). Offering a scope a type has no ranklist for would just yield empty
+    (`SCOPES`, from `kattis_reads.allowed_contexts`): user g/swe/chalmers, uni
+    g/swe, country none (global only). Offering a scope a type has no ranklist for would just yield empty
     results.
   - **`rank` never defaults to `all`** — it's a position within ONE ranklist
-    and differs across contexts, so `_default_scope` returns a concrete scope
+    and differs across contexts, so `default_scope` returns a concrete scope
     for rank (chalmers for user, global else). `all` is fine for score/#users/
     #unis, which are context-invariant, and merges them via `history`'s dedup.
   Legend labels are the entities' **current** display names (`labels`), so an

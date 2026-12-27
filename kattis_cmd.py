@@ -1,9 +1,8 @@
 """The `/kattis` slash command group (user / uni / country) and its glue.
 
-Thin Discord layer: it resolves the requested entities, calls the DB read path
-(`KattisDbConn.resolve` / `history` / `get_top`), and hands a `PlotRequest` +
-series to the pure `plot.render`. People type display names; everything past
-`resolve` is keyed by Kattis slug, and the legend shows each entity's current
+Thin Discord layer: `graph_data.collect` turns what was typed into series, and
+the pure `plot.render` draws them. People type display names; everything past
+`collect` is keyed by Kattis slug, and the legend shows each entity's current
 name. All the metric-vs-type validation is structural — each
 subcommand only offers the metrics valid for its type — so there is no runtime
 combination check.
@@ -14,7 +13,6 @@ the group for `client.tree.add_command(...)`.
 
 import asyncio
 import io
-from datetime import datetime, timedelta
 from typing import Optional
 
 import discord
@@ -22,7 +20,8 @@ from discord import app_commands
 from discord.app_commands import Choice
 
 import plot
-from plot import Metric, Scope, PlotRequest
+from graph_data import METRICS, SCOPES, Metric, Scope, collect, default_scope
+from plot import PlotRequest
 
 
 # Set by setup() at startup.
@@ -30,26 +29,14 @@ kattis_conn = None
 user_conn = None
 
 
-# ---- choice value <-> plot enum maps ----------------------------------------
-_METRIC = {
-    "score": Metric.SCORE, "rank": Metric.RANK,
-    "num_users": Metric.NUM_USERS, "num_affiliations": Metric.NUM_AFFILIATIONS,
-}
-_METRIC_ATTR = {
-    Metric.SCORE: "score", Metric.RANK: "rank",
-    Metric.NUM_USERS: "num_users", Metric.NUM_AFFILIATIONS: "num_affiliations",
-}
-_SCOPE = {"global": Scope.GLOBAL, "swe": Scope.SWE, "chalmers": Scope.CHALMERS}
+# ---- option choices: only what graph_data says exists for the kind ----------
+def _enum_choices(members):
+    return [Choice(name=m.value, value=m.value) for m in members]
 
-SCORE_C = Choice(name="score", value="score")
-RANK_C = Choice(name="rank", value="rank")
-NUSERS_C = Choice(name="num_users", value="num_users")
-NAFF_C = Choice(name="num_affiliations", value="num_affiliations")
-# Scope choices are restricted per type to the ranklists that actually exist
-# (see _allowed_contexts): users have global/swe/chalmers, affiliations only
-# global/swe, countries only global (so /kattis country takes no scope at all).
-SCOPE_CHOICES_USER = [Choice(name=s, value=s) for s in ("global", "swe", "chalmers")]
-SCOPE_CHOICES_UNI = [Choice(name=s, value=s) for s in ("global", "swe")]
+
+# /kattis country takes no scope at all: it has only the global ranklist.
+METRIC_CHOICES = {kind: _enum_choices(ms) for kind, ms in METRICS.items()}
+SCOPE_CHOICES = {kind: _enum_choices(ss) for kind, ss in SCOPES.items()}
 
 _BASE_DESC = {
     "names": "Comma-separated names (or slugs); autocompletes against tracked names.",
@@ -69,16 +56,6 @@ _CHOICE_MAX = 100
 
 _DEFAULT_DAYS = 10 ** 5
 _TOP_FALLBACK = 5  # used when nothing is specified
-
-
-def _default_scope(kind, metric):
-    # rank is a position within ONE ranklist and differs across contexts, so it
-    # must never resolve to 'all' (which would merge/mix ranklists). Pick a
-    # concrete default: chalmers for users (legacy, Chalmers-biased bot), global
-    # otherwise. score/#users/#unis are context-invariant, so 'all' is fine.
-    if metric is Metric.RANK:
-        return Scope.CHALMERS if kind == "user" else Scope.GLOBAL
-    return Scope.ALL
 
 
 group = app_commands.Group(name="kattis", description="Plot Kattis ranklist history.")
@@ -106,59 +83,6 @@ async def _names_autocomplete(interaction: discord.Interaction, current: str):
     return choices(typed + m for m in matches)
 
 
-def _collect(kind, names, extra, used_top, pscope, days, pmetric):
-    """Blocking kattis.db reads (split_names / resolve / get_top / history)
-    -> (asked, series, missing).
-
-    Runs in a worker thread: on the production DB these scans can exceed
-    Discord's 3s interaction deadline, which shows "The application did not
-    respond". `names` is the raw comma-separated option (split here because
-    split_names needs the name index to keep commas that belong to a name);
-    `extra` are (name, slug-or-None) identities from /setname. The top-N are
-    appended last.
-
-    Each typed token becomes one slug per account it names (a name two
-    accounts share gives two lines). `asked` and `missing` are display
-    strings: the typed text for a token nothing matches, else the label."""
-    slugs, unknown = [], []
-
-    def want(found, text=None):
-        if not found and text is not None and text not in unknown:
-            unknown.append(text)
-        for slug in found:
-            if slug not in slugs:
-                slugs.append(slug)
-
-    for token in kattis_conn.split_names(kind, names):
-        want(kattis_conn.resolve(kind, token), token)
-    for name, slug in extra:
-        want([slug] if slug else kattis_conn.resolve(kind, name), name)
-    if used_top > 0:
-        # Pull the top from the chosen scope so the entities actually have rows
-        # in it; 'all' isn't a single ranklist, so fall back to the global list.
-        top_ctx = "global" if pscope is Scope.ALL else pscope.value
-        want(kattis_conn.get_top(kind, top_ctx, used_top) or [])
-    if not slugs:
-        return unknown, [], unknown
-
-    mint = int((datetime.now() - timedelta(days=days)).timestamp())
-    hist = kattis_conn.history(mint, kind, slugs, pscope.value)
-    label = kattis_conn.labels(kind, slugs)
-
-    attr = _METRIC_ATTR[pmetric]
-    series, missing = [], list(unknown)
-    for slug, rows in hist:
-        # Drop points where the metric is NULL (e.g. historical rows with no
-        # num_users) so None never reaches matplotlib.
-        pts = [(datetime.fromtimestamp(r.timestamp), getattr(r, attr))
-               for r in rows if getattr(r, attr) is not None]
-        if pts:
-            series.append((label[slug], pts))
-        else:
-            missing.append(label[slug])
-    return unknown + [label[s] for s in slugs], series, missing
-
-
 async def _fail_deferred(interaction, msg):
     # We deferred publicly ("thinking…"); delete that placeholder so the error
     # can go out ephemeral instead of as a public message.
@@ -171,11 +95,11 @@ async def _fail_deferred(interaction, msg):
 
 async def _run(interaction, kind, names, days, metric, scope, top, log, member=None):
     # metric/scope arrive as raw choice values (str) or None when omitted.
-    pmetric = _METRIC[metric or "score"]
+    pmetric = Metric(metric or "score")
 
     # (name, slug-or-None) identities read before kattis.db is touched (a
     # member's or the caller's /setname). The typed `names` are split and
-    # resolved later, in _collect.
+    # resolved later, in collect.
     extra = []
     # user_conn lookups are a tiny PK read (and that connection is same-thread
     # only), so they stay on the loop, before the defer, with ephemeral errors.
@@ -201,14 +125,14 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
         else:
             used_top = _TOP_FALLBACK
 
-    pscope = _SCOPE[scope] if scope else _default_scope(kind, pmetric)
+    pscope = Scope(scope) if scope else default_scope(kind, pmetric)
 
     # Defer BEFORE touching kattis.db: Discord drops the interaction if it isn't
     # acknowledged within 3s, and the reads below are not reliably that fast.
     await interaction.response.defer(thinking=True)
     try:
         requested, series, missing = await asyncio.to_thread(
-            _collect, kind, names, extra, used_top, pscope, days, pmetric)
+            collect, kattis_conn, kind, names, extra, used_top, pscope, days, pmetric)
     except Exception as e:
         await _fail_deferred(interaction, f"Failed to read history: {e}")
         return
@@ -236,7 +160,7 @@ async def _run(interaction, kind, names, days, metric, scope, top, log, member=N
 
 @group.command(name="user", description="Plot Kattis users' score/rank history.")
 @app_commands.describe(**_USER_DESC)
-@app_commands.choices(metric=[SCORE_C, RANK_C], scope=SCOPE_CHOICES_USER)
+@app_commands.choices(metric=METRIC_CHOICES["user"], scope=SCOPE_CHOICES["user"])
 @app_commands.autocomplete(names=_names_autocomplete)
 async def kattis_user(interaction: discord.Interaction,
                       names: str = "",
@@ -251,7 +175,7 @@ async def kattis_user(interaction: discord.Interaction,
 
 @group.command(name="uni", description="Plot affiliations' score/rank/#users history.")
 @app_commands.describe(**_UNI_DESC)
-@app_commands.choices(metric=[SCORE_C, RANK_C, NUSERS_C], scope=SCOPE_CHOICES_UNI)
+@app_commands.choices(metric=METRIC_CHOICES["uni"], scope=SCOPE_CHOICES["uni"])
 @app_commands.autocomplete(names=_names_autocomplete)
 async def kattis_uni(interaction: discord.Interaction,
                      names: str = "",
@@ -265,7 +189,7 @@ async def kattis_uni(interaction: discord.Interaction,
 
 @group.command(name="country", description="Plot countries' score/rank/#users/#unis history.")
 @app_commands.describe(**_COUNTRY_DESC)
-@app_commands.choices(metric=[SCORE_C, RANK_C, NUSERS_C, NAFF_C])
+@app_commands.choices(metric=METRIC_CHOICES["country"])
 @app_commands.autocomplete(names=_names_autocomplete)
 async def kattis_country(interaction: discord.Interaction,
                          names: str = "",

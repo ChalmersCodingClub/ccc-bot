@@ -18,7 +18,7 @@ put new detail or incident history there, not here:
 
 | Service | Runs | Role |
 |---|---|---|
-| `cccbot` | `main.py` | Discord. Reads `db/kattis.db`, owns `db/user.db`. Scrapes only for `/track-user`. |
+| `cccbot` | `main.py` | Discord. Reads `db/kattis.db` (read-only), owns `db/user.db`. Scrapes only for `/track-user`. |
 | `cccbot-scraper` | `python -m scraper` | Polls ranklists, writes `db/kattis.db`. |
 | `cccbot-problem-scraper` | `python -m problem_scraper` | Polls problem statistics, writes the `problem_*` tables. |
 
@@ -29,11 +29,15 @@ scrapers subclass `KattisHttpClient` (`scraper/http_client.py`).
 ## Tests
 
 Each file runs standalone, offline: `python3 tests/test_<x>.py`.
-`test_collect.py` needs discord.py and `test_plot.py` needs matplotlib; they
-print `skipped` without them, which is not a pass.
+`test_kattis_cmd.py` needs discord.py and matplotlib, `test_plot.py` needs
+matplotlib; they print `skipped` without them, which is not a pass.
 
-## Database rules (`db/kattis_db_conn.py`)
+## Database rules (`db/kattis_db_conn.py`, `db/kattis_reads.py`)
 
+- **Code that only shows data opens `KattisReader`** (read-only, one connection
+  per thread), never `KattisDbConn`. Read queries go in `kattis_reads.py`,
+  schema and writes in `kattis_db_conn.py`. A reader never creates or migrates
+  the DB, so after a schema change a writer has to start first.
 - **Writes are atomic.** Every write helper is `@_atomic`, with no bare
   `commit()`; a scrape writing several tables wraps them in
   `with conn.transaction():`. Never swallow an exception inside an outer
@@ -96,13 +100,15 @@ Use discover **or** observe flags on an entity, not both.
 
 ## Bot rules
 
-- Slash commands only. `plot.py` is pure rendering (matplotlib's `Figure` API,
+- Slash commands only. `graph_data.py` is what a graph shows (metrics, scopes,
+  `collect`) and is shared with other frontends: **no discord or matplotlib
+  import in it**. `plot.py` is pure rendering (matplotlib's `Figure` API,
   never `pyplot`, since it runs in threads); `kattis_cmd.py` is the `/kattis`
   group; `main.py` is wiring plus the account commands.
 - Discord drops an interaction not answered within 3s: defer before touching
   `kattis.db`, and run DB reads and rendering in `asyncio.to_thread`.
 - `rank` must never default to scope `all`. Offer only scopes and metrics that
-  exist for the type.
+  exist for the type (`graph_data.METRICS` / `SCOPES`).
 - `/track-user` input goes through `user_slug_from_input` **before** any fetch.
 - Run replies that echo typed text through `clip`. Build autocomplete lists with
   `choices`, which drops over-long names instead of cutting them.

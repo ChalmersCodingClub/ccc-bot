@@ -4,7 +4,16 @@ The rules to follow are in `CLAUDE.md`; this is the full schema and the reasons.
 
 ## Database (`db/kattis.db`)
 
-Schema managed by `db/kattis_db_conn.py:KattisDbConn`.
+Two classes, one file each:
+- `KattisDbConn` (`db/kattis_db_conn.py`) — schema and write helpers, and the
+  reads by inheritance. For the scrapers and `/track-user`. Creates and migrates
+  the DB when it opens it.
+- `KattisReader` (`db/kattis_reads.py`) — the reads only, on `mode=ro`
+  connections: SQLite itself refuses a write. For anything that only shows data.
+  One connection per thread, so concurrent reads don't queue; the name index is
+  shared between them. It fails on a missing file instead of creating one, so
+  `main.py` builds `Scraper()` (a `KattisDbConn`) first. Test:
+  `tests/test_reader.py`.
 
 **Writes are atomic.** Every write helper is `@_atomic` (no bare `commit()`);
 a scrape that writes several tables wraps them in `with conn.transaction():`,
@@ -119,7 +128,7 @@ name are two lines.
   two at the same score. The bot picks it up within 10 min. Don't alias two
   accounts that were live at the same time (e.g. `esnuid` /
   `loke-gustafsson-7128`): their rows would interleave into a zigzag.
-- **`_Directory`** (`db/kattis_db_conn.py`) — the in-memory name ↔ slug index
+- **`_Directory`** (`db/kattis_reads.py`) — the in-memory name ↔ slug index
   per type, built from one pass over the covering index `idx_<table>_sn` plus
   `slug_alias`, cached `NAMES_CACHE_SECONDS` (10 min; a stale one is served
   while one thread reloads; `kattis_cmd.setup` warms it). Everything below is

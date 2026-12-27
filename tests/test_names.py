@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import db.kattis_db_conn as kdb
+import db.kattis_reads as reads
 from db import KattisDbConn
 
 
@@ -122,9 +122,8 @@ def test_autocomplete_offers_one_choice_per_account():
 
 def test_autocomplete_does_not_query_per_keystroke():
     """The name list is loaded once and reused: a query per keystroke cost up
-    to ~70ms each on prod and queued behind other reads on the shared
-    connection. It is reloaded after NAMES_CACHE_SECONDS, which is when a
-    newly scraped name shows up."""
+    to ~70ms each on prod. It is reloaded after NAMES_CACHE_SECONDS, which is
+    when a newly scraped name shows up."""
     c = KattisDbConn(':memory:')
     _users(c, ['Ada', 'Bob'])
     queries = []
@@ -143,7 +142,7 @@ def test_autocomplete_does_not_query_per_keystroke():
     _users(c, ['Alva'], ts=2000)
     assert c.complete_names('user', 'a') == ['Ada']                     # still cached
     loaded_at, d = c._dirs['user']
-    c._dirs['user'] = (loaded_at - kdb.NAMES_CACHE_SECONDS - 1, d)      # expire it
+    c._dirs['user'] = (loaded_at - reads.NAMES_CACHE_SECONDS - 1, d)    # expire it
     assert c.complete_names('user', 'a') == ['Ada', 'Alva']
 
 
