@@ -1,4 +1,6 @@
 import asyncio
+import traceback
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -14,6 +16,9 @@ from scraper.scraper import EntityGone
 scraper = Scraper()
 kattis_conn = db.KattisReader("db/kattis.db")
 user_conn = db.UserDbConn("db/user.db")
+
+TRACK_USER_MAX = 5
+TRACK_USER_PER_SECONDS = 3600
 
 # No prefix commands any more — message_content (a privileged intent) is no
 # longer needed.
@@ -41,6 +46,10 @@ async def on_ready():
 
 
 @client.tree.command(name="track-user", description="Start tracking a Kattis user by profile URL or slug.")
+# Anyone can run this, each run fetches from Kattis outside the scraper's pacing,
+# and each new user is one more daily job for good (see MAX_PACED_JOBS). Counted
+# per Discord user.
+@app_commands.checks.cooldown(TRACK_USER_MAX, TRACK_USER_PER_SECONDS)
 @app_commands.describe(shortname="Profile URL (https://open.kattis.com/users/joshua-andersson) or just the slug (joshua-andersson)")
 async def track_user(interaction: discord.Interaction, shortname: str):
     await interaction.response.defer(ephemeral=True)
@@ -75,6 +84,18 @@ async def track_user(interaction: discord.Interaction, shortname: str):
         f"Now tracking `{shortname}`. Their score will be scraped daily.",
         ephemeral=True,
     )
+
+
+@track_user.error
+async def track_user_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CommandOnCooldown):
+        minutes = int(error.retry_after // 60) + 1
+        await interaction.response.send_message(
+            f"You can use `/track-user` {TRACK_USER_MAX} times an hour. "
+            f"Try again in {minutes} min.", ephemeral=True)
+        return
+    # Having this handler turns off discord.py's own logging for the command.
+    traceback.print_exception(error)
 
 
 async def _setname_autocomplete(interaction: discord.Interaction, current: str):

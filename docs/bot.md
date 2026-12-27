@@ -88,6 +88,10 @@ observations within 3600s (collapses the per-context duplicates).
   which discord.py also applies to interaction followups.
 - Autocomplete choices over 100 characters are left out (`choices`), never cut:
   a cut name matches nobody when submitted.
+- `/track-user` is limited to 5 uses an hour per Discord user (`TRACK_USER_MAX`),
+  counted in memory, so a restart resets it. Its error handler replaces
+  discord.py's logging for that command, so it must print other errors itself.
+  Test: `tests/test_main.py`.
 - `/track-user` calls `forget_names('user')` after a successful scrape, so
   `/setname` finds the account at once instead of after `NAMES_CACHE_SECONDS`.
 - `plot.render` gives a one-point series a marker; a bare line through one point

@@ -29,8 +29,8 @@ scrapers subclass `KattisHttpClient` (`scraper/http_client.py`).
 ## Tests
 
 Each file runs standalone, offline: `python3 tests/test_<x>.py`.
-`test_kattis_cmd.py` needs discord.py and matplotlib, `test_plot.py` needs
-matplotlib; they print `skipped` without them, which is not a pass.
+`test_main.py` and `test_kattis_cmd.py` need discord.py and matplotlib,
+`test_plot.py` needs matplotlib; they print `skipped` without them, which is not a pass.
 
 ## Database rules (`db/kattis_db_conn.py`, `db/kattis_reads.py`)
 
@@ -109,7 +109,8 @@ Use discover **or** observe flags on an entity, not both.
   `kattis.db`, and run DB reads and rendering in `asyncio.to_thread`.
 - `rank` must never default to scope `all`. Offer only scopes and metrics that
   exist for the type (`graph_data.METRICS` / `SCOPES`).
-- `/track-user` input goes through `user_slug_from_input` **before** any fetch.
+- `/track-user` input goes through `user_slug_from_input` **before** any fetch,
+  and the command keeps its per-user cooldown: every new user is a daily job.
 - Run replies that echo typed text through `clip`. Build autocomplete lists with
   `choices`, which drops over-long names instead of cutting them.
 
@@ -124,7 +125,8 @@ must be committed and pushed first.
 3. If any `.service` file changed or is new: `sudo cp services/*.service
    /etc/systemd/system/`, `sudo systemctl daemon-reload`, and `enable --now` new
    ones. Units are copies, not symlinks. `services/start*.sh` must be executable.
-4. `services/restart.sh`.
+4. `services/restart.sh`, or `services/restart.sh cccbot` when only the bot's own
+   files changed. `db/` and `scraper/http_client.py` are used by all three.
 5. Tail `journalctl`, and run `sudo python3 -B -m statusd once cccbot.` from
    `/opt/progolympstatus`.
 
