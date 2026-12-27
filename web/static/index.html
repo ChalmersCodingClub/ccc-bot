@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Kattis over time</title>
+<meta name="description" content="Compare score and rank history on Kattis for users, universities and countries.">
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/vendor/uPlot-1.6.32/uPlot.min.css">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/vendor/uPlot-1.6.32/uPlot.iife.min.js" defer></script>
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Kattis over time</h1>
+  <button id="share" type="button">Copy link</button>
+</header>
+
+<main>
+  <section class="add" aria-label="Choose what to compare">
+    <div class="search">
+      <input id="search" type="search" autocomplete="off" spellcheck="false" maxlength="100"
+             placeholder="Add a user, university or country"
+             aria-label="Add a user, university or country"
+             role="combobox" aria-expanded="false" aria-controls="results" aria-autocomplete="list">
+      <div id="results" role="listbox" aria-label="Search results" hidden></div>
+    </div>
+    <div class="top" role="group" aria-label="Add the top of a ranklist">
+      <select id="top-n" aria-label="How many"></select>
+      <select id="top" aria-label="Of which ranklist"><option value="">Add from a list…</option></select>
+    </div>
+    <button id="clear" type="button">Clear all</button>
+  </section>
+
+  <section class="filters" aria-label="Chart settings">
+    <div id="ranges" class="segments" role="group" aria-label="Time range"></div>
+    <div class="dates">
+      <input id="from" type="date" aria-label="From">
+      <span aria-hidden="true">–</span>
+      <input id="to" type="date" aria-label="To">
+    </div>
+    <label>Show <select id="metric"></select></label>
+    <label id="list-label">in <select id="list"></select></label>
+    <label>as <select id="view"></select></label>
+    <label id="ref-label">to <select id="ref"></select></label>
+    <label class="check" id="log-label"><input id="log" type="checkbox"> Log scale</label>
+  </section>
+
+  <p id="notice" role="status" hidden></p>
+
+  <figure>
+    <figcaption>
+      <h2 id="title"></h2>
+      <p id="hint">Drag across the chart to zoom in. Double-click to zoom out.</p>
+    </figcaption>
+    <div id="chart" tabindex="0" role="group" aria-label="Chart. Use the left and right arrow keys to read values."></div>
+    <p id="empty" hidden></p>
+  </figure>
+
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th scope="col">Name</th>
+        <th scope="col" class="num" id="th-latest"></th>
+        <th scope="col" class="num">Change</th>
+        <th scope="col" class="num wide">Per week</th>
+        <th><span class="sr">Remove</span></th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</main>
+
+<footer>
+  <p><span id="fresh"></span> Collected about once a day from public pages on
+    <a href="https://open.kattis.com" rel="noopener">open.kattis.com</a>. Not affiliated with Kattis.</p>
+</footer>
+<noscript>This page draws its charts with JavaScript.</noscript>
+</body>
+</html>

@@ -13,6 +13,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from collections import namedtuple
 from datetime import datetime
 
@@ -81,6 +82,16 @@ def allowed_contexts(type):
     return a
 
 
+# Letters that Unicode does not decompose into a base letter plus an accent.
+_PLAIN_LETTERS = str.maketrans({'ø': 'o', 'đ': 'd', 'ð': 'd', 'ł': 'l', 'æ': 'ae', 'þ': 'th', 'ı': 'i'})
+
+
+def _fold(text):
+    """Casefolded and without accents, so "goran" finds "Göran"."""
+    text = unicodedata.normalize('NFKD', text.casefold())
+    return ''.join(c for c in text if not unicodedata.combining(c)).translate(_PLAIN_LETTERS)
+
+
 class _Directory:
     """Who is who for one type, built from every (slug, display name) pair in
     its obs table plus slug_alias. Identity is the *canonical* slug: an
@@ -93,7 +104,8 @@ class _Directory:
     by_name   casefolded name -> canonical slugs that ever carried it,
               most recently seen first (more than one = a shared name)
     by_slug   casefolded stored or canonical slug -> canonical slug
-    names     [(casefolded name, name, canonical slug)], sorted"""
+    names     [(casefolded name, name, canonical slug)], sorted
+    current   [(folded current name, current name, canonical slug)], sorted"""
 
     def __init__(self, rows, alias):
         self.canon = dict(alias)
@@ -126,6 +138,7 @@ class _Directory:
         for (f, c), ts in sorted(last.items(), key=lambda kv: (-kv[1], kv[0][1])):
             self.by_name.setdefault(f, []).append(c)
         self.names.sort()
+        self.current = sorted((_fold(name), name, c) for c, name in self.label.items())
 
 
 _EMPTY_DIRECTORY = _Directory([], {})
@@ -342,11 +355,67 @@ class KattisReads:
                 break
         return out
 
+    # ---- for public frontends: current names only ----------------------------
+    #
+    # resolve() and complete_names() also find an account by what it used to be
+    # called. The web app is open to everyone, and must not let a stranger go
+    # from an old name or slug to the current account.
+
+    def search(self, type, text, limit=10):
+        """[(slug, current name)] matching `text`, ignoring case and accents:
+        names starting with it, then names where a later word does, then other
+        matches in the name or the slug. Never an earlier name or slug."""
+        q = _fold(text).strip()
+        if not q:
+            return []
+        starts, word, inside = [], [], []
+        for folded, name, slug in self._directory(type).current:
+            i = folded.find(q)
+            if i == 0:
+                starts.append((slug, name))
+            elif i > 0 and (' ' + q) in folded:
+                word.append((slug, name))
+            elif i > 0 or q in slug.casefold():
+                inside.append((slug, name))
+        return [*starts, *word, *inside][:limit]
+
+    def current_name(self, type, slug):
+        """The name of the account now at exactly `slug`; None if there is none,
+        also when `slug` is an earlier slug of a known account."""
+        return self._directory(type).label.get(slug)
+
+    def observations(self, type, slug):
+        """[(context, HistoryRow)] of one account by time, from every ranklist it
+        was ever seen in. history() reads only the lists the bot offers."""
+        d = self._directory(type)
+        stored = sorted(d.members.get(slug, (slug,)))
+        build = _HISTORY_ROW_BUILDER[type]
+        rows = self.conn.execute(
+            f'SELECT {_HISTORY_COLS_BY_TYPE[type]}, context FROM {_TABLE_BY_TYPE[type]} '
+            f'WHERE shortname IN ({",".join("?" * len(stored))})', stored).fetchall()
+        return sorted(((r[-1], build(r)) for r in rows), key=lambda cr: cr[1].timestamp)
+
+    def ranklists(self, type):
+        """{context: newest timestamp} of every ranklist of this type. One index
+        seek per list (GROUP BY would walk the whole index)."""
+        t = _TABLE_BY_TYPE[type]
+        return dict(self.conn.execute(
+            f'WITH RECURSIVE c(x) AS (SELECT MIN(context) FROM {t} UNION ALL '
+            f'SELECT (SELECT MIN(context) FROM {t} WHERE context > x) FROM c WHERE x IS NOT NULL) '
+            f'SELECT x, (SELECT MAX(timestamp) FROM {t} WHERE context = x) FROM c WHERE x IS NOT NULL'))
+
+    # ---- top-N ---------------------------------------------------------------
+
     def get_top(self, type, place, cnt):
-        """Slugs of the top `cnt` entities of one ranklist, best first."""
-        table = _TABLE_BY_TYPE.get(type)
-        if table is None or place not in allowed_contexts(type):
+        """Slugs of the top `cnt` entities of one ranklist, best first. None if
+        it is not a ranklist the bot offers for this type; see top_of."""
+        if type not in _TABLE_BY_TYPE or place not in allowed_contexts(type):
             return None
+        return self.top_of(type, place, cnt)
+
+    def top_of(self, type, place, cnt):
+        """get_top for any ranklist we record (see ranklists); [] if unknown."""
+        table = _TABLE_BY_TYPE[type]
         # Take each entity's LATEST row in this context, then sort by score.
         # We can't just take MAX(timestamp)'s rows: for users the per-user
         # backstop writes lone context='global' rows at their own timestamps,

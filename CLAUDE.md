@@ -11,16 +11,18 @@ put new detail or incident history there, not here:
 - `docs/database.md` — schema, entity flags, slugs, names, the 2026-12 backfill
 - `docs/scrapers.md` — parsing, scheduling, failure handling, Kattis HTML quirks
 - `docs/bot.md` — slash commands, read path, query plans
+- `docs/web.md` — the public web app: API, charts, running it, going live
 - `docs/problem-toplists.md` — **required before any `problem_toplist` query**,
   including ad hoc ones ("fastest solutions lost by X")
 
-## Architecture: three systemd services, one shared SQLite DB
+## Architecture: four systemd services, one shared SQLite DB
 
 | Service | Runs | Role |
 |---|---|---|
 | `cccbot` | `main.py` | Discord. Reads `db/kattis.db` (read-only), owns `db/user.db`. Scrapes only for `/track-user`. |
 | `cccbot-scraper` | `python -m scraper` | Polls ranklists, writes `db/kattis.db`. |
 | `cccbot-problem-scraper` | `python -m problem_scraper` | Polls problem statistics, writes the `problem_*` tables. |
+| `cccbot-web` | `python -m web` | Public web app on `127.0.0.1:8450`, behind nginx. Reads `db/kattis.db` (read-only). |
 
 They share only the SQLite files (WAL mode). Keep scraping out of the Discord
 process: scheduling must not depend on the event loop or reconnects. Both
@@ -30,7 +32,8 @@ scrapers subclass `KattisHttpClient` (`scraper/http_client.py`).
 
 Each file runs standalone, offline: `python3 tests/test_<x>.py`.
 `test_main.py` and `test_kattis_cmd.py` need discord.py and matplotlib,
-`test_plot.py` needs matplotlib; they print `skipped` without them, which is not a pass.
+`test_plot.py` needs matplotlib, `test_web_server.py` needs aiohttp; they print
+`skipped` without them, which is not a pass. Also `node tests/test_web_transform.mjs`.
 
 ## Database rules (`db/kattis_db_conn.py`, `db/kattis_reads.py`)
 
@@ -114,6 +117,16 @@ Use discover **or** observe flags on an entity, not both.
 - Run replies that echo typed text through `clip`. Build autocomplete lists with
   `choices`, which drops over-long names instead of cutting them.
 
+## Web app rules
+
+- **Public, so current names only.** Never use `resolve`, `complete_names` or
+  `HistoryRow.display_name` in `web/`: they lead from an earlier name or slug to
+  the current account (user's decision, 2026-12-27). Never open `user.db` there.
+- Names are typed by strangers: `textContent`, never `innerHTML`. No inline script
+  or style and nothing from another host; the Content-Security-Policy blocks both.
+- The server sends one entity's whole history; metrics, ranges and views are
+  computed in the browser (`web/static/transform.js`).
+
 ## Deployment
 
 **Claude may deploy to production itself** (`ssh po`, repo at
@@ -126,7 +139,8 @@ must be committed and pushed first.
    /etc/systemd/system/`, `sudo systemctl daemon-reload`, and `enable --now` new
    ones. Units are copies, not symlinks. `services/start*.sh` must be executable.
 4. `services/restart.sh`, or `services/restart.sh cccbot` when only the bot's own
-   files changed. `db/` and `scraper/http_client.py` are used by all three.
+   files changed. `db/` is used by all four, `scraper/http_client.py` by all but
+   the web app.
 5. Tail `journalctl`, and run `sudo python3 -B -m statusd once cccbot.` from
    `/opt/progolympstatus`.
 

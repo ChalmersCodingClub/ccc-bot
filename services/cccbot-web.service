@@ -1,0 +1,14 @@
+[Unit]
+Description=Run CCC bot web app
+After=network.target
+
+[Service]
+User=webmaster
+WorkingDirectory=/home/webmaster/ccc-bot/
+ExecStart=/home/webmaster/ccc-bot/services/start-web.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+

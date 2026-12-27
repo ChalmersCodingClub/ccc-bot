@@ -1,8 +1,8 @@
 #!/bin/bash
-# Restart the ccc-bot systemd services: all three, or only the ones named.
+# Restart the ccc-bot systemd services: all four, or only the ones named.
 #   services/restart.sh             # everything
 #   services/restart.sh cccbot      # only the Discord bot
-all=(cccbot cccbot-scraper cccbot-problem-scraper)
+all=(cccbot cccbot-scraper cccbot-problem-scraper cccbot-web)
 services=("$@")
 [ $# -eq 0 ] && services=("${all[@]}")
 for s in "${services[@]}"; do
